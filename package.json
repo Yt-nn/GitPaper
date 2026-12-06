@@ -1,0 +1,66 @@
+{
+  "name": "gitpaper",
+  "private": true,
+  "version": "0.1.1",
+  "description": "A lightweight WYSIWYG Markdown editor for GitHub.",
+  "license": "MIT",
+  "author": "GitPaper contributors",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Yt-nn/GitPaper.git"
+  },
+  "homepage": "https://github.com/Yt-nn/GitPaper",
+  "bugs": {
+    "url": "https://github.com/Yt-nn/GitPaper/issues"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@fontsource-variable/source-sans-3": "^5.3.1",
+    "@fontsource-variable/source-serif-4": "^5.3.1",
+    "@tauri-apps/api": "2.13.0",
+    "@tauri-apps/plugin-opener": "2.7.3",
+    "@tiptap/extension-code-block-lowlight": "3.35.1",
+    "@tiptap/extension-image": "3.35.1",
+    "@tiptap/extension-link": "3.35.1",
+    "@tiptap/extension-table": "3.35.1",
+    "@tiptap/extension-task-item": "3.35.1",
+    "@tiptap/extension-task-list": "3.35.1",
+    "@tiptap/extensions": "3.35.1",
+    "@tiptap/pm": "3.35.1",
+    "@tiptap/react": "3.35.1",
+    "@tiptap/starter-kit": "3.35.1",
+    "katex": "0.19.1",
+    "lowlight": "3.3.0",
+    "lucide-react": "1.84.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remark-frontmatter": "5.0.0",
+    "remark-gfm": "4.0.1",
+    "remark-math": "6.0.0",
+    "remark-parse": "11.0.0",
+    "remark-stringify": "11.0.0",
+    "unified": "11.0.5",
+    "zustand": "5.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.3.5",
+    "@tauri-apps/cli": "2.13.0",
+    "@types/katex": "0.16.7",
+    "@types/node": "^24.10.1",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "5.2.0",
+    "tailwindcss": "4.3.5",
+    "typescript": "5.9.3",
+    "vite": "7.3.8",
+    "vitest": "5.1.2"
+  }
+}
