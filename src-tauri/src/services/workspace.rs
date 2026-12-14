@@ -133,6 +133,21 @@ impl WorkspaceService {
         let normalized = normalize(&joined);
         let normalized_root = normalize(root);
 
+        // The webview must never create, rename or delete Git's own metadata
+        // (a hook written through the file API would execute on the next Git
+        // command). All repository file operations go through this check.
+        if let Some(first) = candidate
+            .components()
+            .find(|component| !matches!(component, Component::CurDir))
+        {
+            if first.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git") {
+                return Err(AppError::new(
+                    "PATH_INVALID",
+                    "不允许通过文稿操作访问 .git 目录",
+                ));
+            }
+        }
+
         if !normalized.starts_with(&normalized_root) {
             return Err(AppError::new(
                 "PATH_OUTSIDE_WORKSPACE",
@@ -740,15 +755,51 @@ fn sanitize_file_name(name: &str) -> String {
         .unwrap_or("image")
         .trim()
         .to_string();
-    let cleaned: String = base
+    // Characters that break a Markdown destination (spaces, `#`, `%`,
+    // brackets, parentheses) are folded into `-`. Without this, an image named
+    // `my photo.png` is written as `![x](assets/my photo.png)` and is no longer
+    // parsed as an image on the next open or on GitHub.
+    let replaced: String = base
         .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\0' => '_',
-            c if c.is_control() => '_',
-            c => c,
+        .map(|c| {
+            if c.is_whitespace()
+                || matches!(
+                    c,
+                    '<' | '>'
+                        | ':'
+                        | '"'
+                        | '|'
+                        | '?'
+                        | '*'
+                        | '#'
+                        | '%'
+                        | '['
+                        | ']'
+                        | '('
+                        | ')'
+                        | '\\'
+                        | '\0'
+                )
+                || c.is_control()
+            {
+                '-'
+            } else {
+                c
+            }
         })
         .collect();
-    let cleaned = cleaned.trim_matches('.').to_string();
+    let mut cleaned = String::with_capacity(replaced.len());
+    for ch in replaced.chars() {
+        if ch == '-' && cleaned.ends_with('-') {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    // Do not leave a separator directly before the extension (`final-.png`).
+    let cleaned = cleaned.replace("-.", ".");
+    let cleaned = cleaned
+        .trim_matches(|c: char| c == '.' || c == '-' || c == '_')
+        .to_string();
     if cleaned.is_empty() {
         "image.png".to_string()
     } else {
@@ -837,5 +888,28 @@ mod tests {
         assert!(dir.join(&third).is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asset_file_names_are_markdown_safe() {
+        assert_eq!(sanitize_file_name("my photo.png"), "my-photo.png");
+        assert_eq!(sanitize_file_name("图 #1 (final).png"), "图-1-final.png");
+        assert_eq!(sanitize_file_name("a%20b.png"), "a-20b.png");
+        assert_eq!(sanitize_file_name("   "), "image.png");
+    }
+
+    #[test]
+    fn git_metadata_paths_are_rejected() {
+        let root = std::env::temp_dir().join(format!(
+            "gitpaper-resolve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        assert!(WorkspaceService::resolve(&root, ".git/config").is_err());
+        assert!(WorkspaceService::resolve(&root, "./.git/config").is_err());
+        assert!(WorkspaceService::resolve(&root, r".\.git\hooks\pre-commit").is_err());
+        assert!(WorkspaceService::resolve(&root, ".GIT/hooks/pre-commit").is_err());
+        assert!(WorkspaceService::resolve(&root, "notes/.gitkeep").is_ok());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

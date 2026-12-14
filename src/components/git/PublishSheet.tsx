@@ -36,16 +36,27 @@ export function PublishSheet({
     warnings: number;
   } | null>(null);
   const [healthOpen, setHealthOpen] = useState(false);
+  // App passes an inline close callback, so it changes identity on every
+  // render. Keeping it in a ref means the Escape listener can stay stable
+  // without re-running the "reset to review" effect on unrelated renders.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // Reset to the review tab only when the sheet is (re)opened. Depending on
+  // `onClose` here would also fire on every keystroke/autosave — App re-renders
+  // — and would throw away a commit message the user is typing.
+  useEffect(() => {
+    if (open) setTab('review');
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
-    setTab('review');
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [open]);
 
   useEffect(() => {
     const onMove = (event: MouseEvent) => {

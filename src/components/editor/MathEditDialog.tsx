@@ -46,7 +46,7 @@ export function MathEditDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/30"
+      className="fixed inset-x-0 bottom-0 top-12 z-50 flex items-center justify-center bg-black/30"
       onClick={onCancel}
     >
       <div

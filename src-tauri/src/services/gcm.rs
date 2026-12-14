@@ -3,6 +3,23 @@ use std::process::{Command, Stdio};
 
 use crate::error::{AppError, AppResult};
 
+/// Windows: `git.exe` is a console program. Spawning it from this GUI process
+/// (which has no console of its own) would open a console window that flashes
+/// on screen. Every credential check runs `git`, so without this flag the app
+/// appears to spam cmd windows on startup and during GitHub login.
+fn hide_console_window(command: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = command;
+    }
+}
+
 /// A credential returned by Git Credential Manager.
 #[derive(Debug, Clone)]
 pub struct GcmCredential {
@@ -28,11 +45,14 @@ impl GcmService {
     }
 
     fn helper_works(name: &str) -> bool {
-        Command::new("git")
+        let mut command = Command::new("git");
+        command
             .arg(format!("credential-{name}"))
             .arg("--version")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        hide_console_window(&mut command);
+        command
             .status()
             .map(|status| status.success())
             .unwrap_or(false)
@@ -68,6 +88,7 @@ impl GcmService {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        hide_console_window(&mut command);
 
         if allow_ui {
             // Allow GCM to open its own authorization dialog.
@@ -123,6 +144,7 @@ impl GcmService {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        hide_console_window(&mut command);
 
         if let Ok(mut child) = command.spawn() {
             if let Some(stdin) = child.stdin.as_mut() {
@@ -169,16 +191,16 @@ fn sanitize_gcm_stderr(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let lower = text.to_ascii_lowercase();
     if lower.contains("cancel") || lower.contains("cancelled") || lower.contains("canceled") {
-        "已取消 GitHub 登录".to_string()
+        "已取消 GitHub 授权".to_string()
     } else if lower.contains("terminal prompts disabled") {
-        "GitHub 登录已取消或当前环境不允许打开授权界面".to_string()
+        "GitHub 授权已取消或当前环境不允许打开授权界面".to_string()
     } else {
         let detail = text.trim();
         if detail.is_empty() {
-            "GitHub 登录未完成，请重试".to_string()
+            "GitHub 授权未完成，请重试".to_string()
         } else {
             format!(
-                "GitHub 登录未完成：{}",
+                "GitHub 授权未完成：{}",
                 detail.chars().take(240).collect::<String>()
             )
         }

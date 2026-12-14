@@ -287,10 +287,15 @@ function convertBlock(node: RootContent, ctx: ConvertContext): PMNode[] | null {
     case 'table':
       return [convertTable(node, ctx)];
 
-    case 'html':
+    case 'html': {
+      // HTML made only of images is editable as a normal image paragraph, so a
+      // resized image survives the round-trip instead of becoming raw HTML.
+      const images = imagesFromHtmlBlock(node.value);
+      if (images) return images;
       // Block-level HTML: keep verbatim, never drop.
       ctx.hasUnsupported = true;
       return [{ type: 'rawBlock', attrs: { value: node.value, format: 'html' } }];
+    }
 
     case 'math':
       return [{ type: 'mathBlock', attrs: { value: node.value } }];
@@ -423,6 +428,93 @@ function convertTable(node: Table, ctx: ConvertContext): PMNode {
 // Inline level
 
 
+/** `<img …>` tag as it appears in HTML the editor writes for resized images. */
+const IMG_TAG_PATTERN = '<img\\b[^>]*\\/?>';
+
+interface HtmlImageAttrs {
+  src: string;
+  alt: string | null;
+  title: string | null;
+  width: number | null;
+  /** `<img width="50%">`: kept as raw HTML because it cannot map to pixels. */
+  percentWidth: boolean;
+}
+
+function imgTagRegex(): RegExp {
+  return new RegExp(IMG_TAG_PATTERN, 'gi');
+}
+
+/** HTML attribute values are entity-encoded; the editor stores raw text. */
+function decodeHtmlAttribute(value: string): string {
+  return value
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;|&#x0*27;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&amp;/gi, '&');
+}
+
+function parseImageTag(tag: string): HtmlImageAttrs | null {
+  const match = /^<img\b([\s\S]*?)\/?>$/i.exec(tag.trim());
+  if (!match) return null;
+
+  const attrs: Record<string, string> = {};
+  const attrRe = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+  let item: RegExpExecArray | null;
+  while ((item = attrRe.exec(match[1])) !== null) {
+    attrs[item[1].toLowerCase()] = decodeHtmlAttribute(item[2] ?? item[3] ?? item[4] ?? '');
+  }
+
+  const src = attrs.src?.trim();
+  if (!src) return null;
+  // A percentage width cannot be turned into pixels without the content width,
+  // so such images are kept as raw HTML instead of rendering at a wrong size.
+  const widthRaw = (attrs.width ?? '').trim();
+  const percentWidth = /%$/.test(widthRaw);
+  const width =
+    !widthRaw || percentWidth
+      ? Number.NaN
+      : Number.parseInt(widthRaw.replace(/px$/i, ''), 10);
+  return {
+    src,
+    alt: attrs.alt ?? null,
+    title: attrs.title ?? null,
+    width: Number.isFinite(width) && width > 0 ? width : null,
+    percentWidth,
+  };
+}
+
+function imageNode(image: HtmlImageAttrs): PMNode {
+  return {
+    type: 'image',
+    attrs: { src: image.src, alt: image.alt, title: image.title, width: image.width },
+  };
+}
+
+/**
+ * Parses an HTML block that contains nothing but `<img>` tags (optionally
+ * wrapped in `<p align="…">`). This is how the editor persists side-by-side
+ * images, and it is also the common GitHub README pattern for image rows.
+ * Returns null for any other HTML so the block stays verbatim.
+ */
+function imagesFromHtmlBlock(value: string): PMNode[] | null {
+  const trimmed = value.trim();
+  const inner = trimmed.replace(/^<p\b[^>]*>/i, '').replace(/<\/p>$/i, '');
+
+  const tags = inner.match(imgTagRegex());
+  if (!tags || tags.length === 0) return null;
+  if (inner.replace(imgTagRegex(), '').trim() !== '') return null;
+
+  const parsed = tags
+    .map(parseImageTag)
+    .filter((image): image is HtmlImageAttrs => image !== null);
+  // Percentage widths are expression of layout we cannot represent in pixels;
+  // keeping the block verbatim is the only lossless option.
+  if (parsed.length === 0 || parsed.some((image) => image.percentWidth)) return null;
+  return [{ type: 'paragraph', content: parsed.map(imageNode) }];
+}
+
+
 function convertInline(nodes: PhrasingContent[], ctx: ConvertContext): PMNode[] {
   const out: PMNode[] = [];
   // mdast emits `<mark>` and `</mark>` as separate html nodes with no children,
@@ -519,6 +611,13 @@ function convertInline(nodes: PhrasingContent[], ctx: ConvertContext): PMNode[] 
         break;
 
       case 'html': {
+        // A single `<img …>` tag becomes a real image node so width survives.
+        // Percentage widths stay raw inline HTML to avoid losing the ratio.
+        const image = parseImageTag(node.value);
+        if (image && !image.percentWidth) {
+          out.push(imageNode(image));
+          break;
+        }
         // `<mark>` is the one inline HTML tag we round-trip as a real mark, so
         // highlighting stays editable instead of becoming a read-only blob.
         const tag = node.value.trim().toLowerCase();

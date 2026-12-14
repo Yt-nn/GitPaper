@@ -984,6 +984,34 @@ mod tests {
         assert_eq!(percent_decode("a%2"), "a%2");
     }
 
+    /// Images written as HTML (resized / side-by-side) or through a reference
+    /// definition are still real references and must not be treated as orphans.
+    #[test]
+    fn html_and_reference_images_are_not_orphans() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitpaper-links-html-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets/images")).unwrap();
+        std::fs::write(dir.join("assets/images/resized.png"), b"png").unwrap();
+        std::fs::write(dir.join("assets/images/referenced.png"), b"png").unwrap();
+        std::fs::write(
+            dir.join("README.md"),
+            "# 文档\n\n<img src=\"assets/images/resized.png\" width=\"240\" />\n\n\
+             ![图][shot]\n\n[shot]: assets/images/referenced.png\n",
+        )
+        .unwrap();
+
+        let mut index = RepoIndex::new();
+        index.build(&dir).unwrap();
+
+        let orphans = find_orphan_assets(&dir, &index.link_snapshot()).unwrap();
+        assert!(orphans.is_empty(), "unexpected orphans: {orphans:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn valid_percent_escape_is_decoded() {
         assert_eq!(percent_decode("my%20file.png"), "my file.png");

@@ -34,6 +34,7 @@ import {
   Sigma,
 } from 'lucide-react';
 import type { AiScene } from '../../types';
+import { toggleOrderedListContinue } from '../../editor/list-commands';
 
 interface EditorToolbarProps {
   editor: Editor | null;
@@ -512,7 +513,9 @@ export function EditorToolbar({
         title="有序列表"
         active={active.orderedList}
         disabled={disabled}
-        onClick={() => editor?.chain().focus().toggleOrderedList().run()}
+        onClick={() => {
+          if (editor) toggleOrderedListContinue(editor);
+        }}
       >
         <ListOrdered size={15} />
       </ToolButton>

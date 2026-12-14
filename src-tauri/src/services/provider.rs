@@ -9,7 +9,7 @@ use crate::models::{
 };
 use crate::services::token::TokenSet;
 
-const USER_AGENT: &str = "GitPaper/0.1.1";
+const USER_AGENT: &str = "GitPaper/0.1.3";
 
 const GITHUB_API: &str = "https://api.github.com";
 const GITEE_API: &str = "https://gitee.com/api/v5";
@@ -129,7 +129,7 @@ impl ProviderApi {
         match status {
             reqwest::StatusCode::UNAUTHORIZED => AppError::new(
                 "TOKEN_INVALID",
-                format!("{name} 访问令牌已失效，请重新登录"),
+                format!("{name} 访问令牌已失效，请重新连接账号"),
             ),
             reqwest::StatusCode::FORBIDDEN => AppError::new(
                 "RATE_LIMITED",

@@ -17,8 +17,8 @@ import * as api from '../../services/api';
 import { useAppStore } from '../../stores/app-store';
 
 interface RepositoryPickerProps {
-  onOpened: () => void;
-  onLogin: () => void;
+  /** Opens the on-demand connection dialog. */
+  onConnect: () => void;
 }
 
 type Mode = 'list' | 'create' | 'clone';
@@ -32,7 +32,7 @@ function repoCacheKey(provider: ProviderId, login: string): string {
   return `gitpaper.repos.${provider}.${login.toLowerCase()}`;
 }
 
-export function RepositoryPicker({ onOpened, onLogin }: RepositoryPickerProps) {
+export function RepositoryPicker({ onConnect }: RepositoryPickerProps) {
   const auth = useAppStore((s) => s.auth);
   const recentWorkspaces = useAppStore((s) => s.recentWorkspaces);
   const refreshRecent = useAppStore((s) => s.refreshRecent);
@@ -149,6 +149,19 @@ export function RepositoryPicker({ onOpened, onLogin }: RepositoryPickerProps) {
     void loadRepos(1, '', false);
   }, [auth.authenticated, account, loadRepos]);
 
+  // Disconnecting must not leave a stale remote list (and its clone buttons)
+  // visible without credentials. Bumping the sequence also discards a list
+  // request that was already in flight.
+  useEffect(() => {
+    if (account) return;
+    requestSeq.current += 1;
+    setRepos([]);
+    setHasMore(false);
+    setPage(1);
+    setLoading(false);
+    setError(null);
+  }, [account]);
+
   // Debounced search.
   useEffect(() => {
     if (!auth.authenticated || !account) return;
@@ -173,7 +186,6 @@ export function RepositoryPicker({ onOpened, onLogin }: RepositoryPickerProps) {
       const picked = await api.dialogPickFolder('选择本地 Git 仓库');
       if (!picked) return;
       await openWorkspace(picked);
-      onOpened();
     } catch (openError) {
       pushToast({ kind: 'error', message: (openError as Error).message });
     }
@@ -181,7 +193,7 @@ export function RepositoryPicker({ onOpened, onLogin }: RepositoryPickerProps) {
 
   const handleCreate = async () => {
     if (!account) {
-      pushToast({ kind: 'error', message: '请先登录后再创建仓库' });
+      onConnect();
       return;
     }
     if (!newName.trim()) {
@@ -234,7 +246,6 @@ export function RepositoryPicker({ onOpened, onLogin }: RepositoryPickerProps) {
       });
       setWorkspace(info);
       pushToast({ kind: 'success', message: `已克隆 ${repo.fullName}` });
-      onOpened();
     } catch (cloneError) {
       pushToast({ kind: 'error', message: (cloneError as Error).message });
     } finally {
@@ -313,7 +324,7 @@ export function RepositoryPicker({ onOpened, onLogin }: RepositoryPickerProps) {
             className="mb-3 rounded border px-2 py-2 text-[11px] leading-relaxed"
             style={{ borderColor: 'var(--gp-border)', color: 'var(--gp-text-muted)' }}
           >
-            未登录也可以打开本地文稿集；登录后可浏览远端。
+            未连接也可以打开本地文稿集；连接后可浏览远端。
           </div>
         )}
 
@@ -408,7 +419,6 @@ export function RepositoryPicker({ onOpened, onLogin }: RepositoryPickerProps) {
                           onClick={async () => {
                             try {
                               await openWorkspace(item.root);
-                              onOpened();
                             } catch (openError) {
                               pushToast({ kind: 'error', message: (openError as Error).message });
                             }
@@ -433,7 +443,6 @@ export function RepositoryPicker({ onOpened, onLogin }: RepositoryPickerProps) {
                           onClick={async () => {
                             try {
                               await openWorkspace(item.root);
-                              onOpened();
                             } catch (openError) {
                               pushToast({ kind: 'error', message: (openError as Error).message });
                             }
@@ -488,18 +497,23 @@ export function RepositoryPicker({ onOpened, onLogin }: RepositoryPickerProps) {
                   >
                     重试
                   </button>
+                  {!fromCache && (
+                    <button className="ml-2 underline" onClick={onConnect}>
+                      连接账号
+                    </button>
+                  )}
                 </div>
               )}
 
               {!account && (
                 <div className="py-12 text-center text-sm" style={{ color: 'var(--gp-text-muted)' }}>
-                  <div>登录 {PROVIDER_LABEL[provider]} 后可浏览远端仓库</div>
+                  <div>连接 {PROVIDER_LABEL[provider]} 后可浏览远端仓库</div>
                   <button
                     className="mt-3 rounded px-3 py-1.5 text-xs text-white"
                     style={{ background: 'var(--gp-accent)' }}
-                    onClick={onLogin}
+                    onClick={onConnect}
                   >
-                    去登录
+                    连接账号
                   </button>
                 </div>
               )}
@@ -518,7 +532,7 @@ export function RepositoryPicker({ onOpened, onLogin }: RepositoryPickerProps) {
                 <div className="py-12 text-center text-sm" style={{ color: 'var(--gp-text-muted)' }}>
                   没有找到仓库
                   <div className="mt-1 text-[11px] opacity-80">
-                    私有仓库需要在登录时勾选「同时访问私有仓库」
+                    私有仓库需要在连接时授权访问
                   </div>
                 </div>
               )}
@@ -662,7 +676,7 @@ export function RepositoryPicker({ onOpened, onLogin }: RepositoryPickerProps) {
               <button
                 className="flex items-center gap-2 rounded-md px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
                 style={{ background: 'var(--gp-accent)' }}
-                disabled={creating || !account}
+                disabled={creating}
                 onClick={() => void handleCreate()}
               >
                 {creating && <Loader2 size={14} className="animate-spin" />}

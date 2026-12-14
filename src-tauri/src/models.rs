@@ -200,7 +200,13 @@ pub enum GitFileStatusKind {
 #[serde(rename_all = "camelCase")]
 pub struct GitFileStatus {
     pub path: String,
+    /// Backwards-compatible primary old path (HEAD side for staged renames).
     pub old_path: Option<String>,
+    /// Every path this rename came from. A file can be staged as A→B and then
+    /// renamed again in the worktree to C, in which case both A and B must be
+    /// removed/restored.
+    #[serde(default)]
+    pub old_paths: Vec<String>,
     pub status: GitFileStatusKind,
     pub staged: bool,
     /// Working tree changes that are not represented in the index (yet).
@@ -238,6 +244,15 @@ pub struct CommitRequest {
     pub message: String,
     pub paths: Vec<String>,
     pub stage_all: bool,
+    /// Review checks the user explicitly dismissed as false positives.
+    #[serde(default)]
+    pub ignored_review_keys: Vec<String>,
+    /// Filled by the backend from the connected account when Git has no
+    /// configured identity. Kept optional so existing callers stay valid.
+    #[serde(default)]
+    pub author_name: Option<String>,
+    #[serde(default)]
+    pub author_email: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -404,6 +419,9 @@ pub struct AppSettings {
     /// Hide chrome for immersive writing.
     #[serde(default)]
     pub focus_mode: bool,
+    /// Close button hides to the tray instead of quitting.
+    #[serde(default = "default_close_to_tray")]
+    pub close_to_tray: bool,
     /// Typography density: `default` | `magazine` | `tech` | `compact`.
     #[serde(default = "default_editor_layout")]
     pub editor_layout: String,
@@ -451,6 +469,10 @@ fn default_asset_placement() -> String {
     "repo".into()
 }
 
+fn default_close_to_tray() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -462,6 +484,7 @@ impl Default for AppSettings {
             editor_font_size: default_editor_font_size(),
             editor_spell_check: false,
             focus_mode: false,
+            close_to_tray: default_close_to_tray(),
             editor_layout: default_editor_layout(),
             asset_placement: default_asset_placement(),
             session_tabs: serde_json::Map::new(),
@@ -787,6 +810,11 @@ pub struct HealthReport {
     pub warnings: usize,
     pub docs_count: usize,
     pub built_at: i64,
+    /// False while the Markdown index is still being built. Health data
+    /// (especially orphan assets) is incomplete in that state and destructive
+    /// actions must stay disabled.
+    #[serde(default)]
+    pub index_ready: bool,
 }
 
 /// A safe, mechanical fix the user can apply without reviewing prose.
@@ -800,6 +828,10 @@ pub struct HealthFix {
     /// Full file content after the fix. The UI shows a diff before applying.
     pub content: String,
     pub changed_lines: usize,
+    /// File mtime when the fix was generated, used as an optimistic lock so a
+    /// concurrently edited file is never overwritten silently.
+    #[serde(default)]
+    pub modified_at: Option<i64>,
 }
 
 
@@ -845,4 +877,8 @@ pub struct ReminderView {
     pub notified_at: Option<i64>,
     pub snoozed_until: Option<i64>,
     pub dismissed_at: Option<i64>,
+    /// True when the reminder was archived as expired instead of being
+    /// ignored by the user.
+    #[serde(default)]
+    pub auto_dismissed: bool,
 }

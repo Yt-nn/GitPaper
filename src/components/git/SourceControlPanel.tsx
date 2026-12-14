@@ -50,6 +50,14 @@ const STATUS_META: Record<
   conflicted: { label: '!', color: 'var(--gp-danger)', icon: AlertTriangle },
 };
 
+/**
+ * Repositories whose remote state was fetched once in this session.
+ *
+ * `git_status` compares against the local remote-tracking refs; without a
+ * fetch, `behind` stays at zero forever and the pull action never appears.
+ */
+const fetchedWorkspaces = new Set<string>();
+
 function formatTime(timestamp: number): string {
   const date = new Date(timestamp * 1000);
   const diffMs = Date.now() - date.getTime();
@@ -186,6 +194,16 @@ export function SourceControlPanel({
     if (!workspace) return;
     void refresh();
     void loadHistory();
+    // Fetch once per repository per session so `behind` is accurate before the
+    // user tries to publish. Failures stay silent: offline editing still works
+    // and the explicit「获取」button surfaces authentication problems.
+    if (!fetchedWorkspaces.has(workspace.root)) {
+      fetchedWorkspaces.add(workspace.root);
+      void api
+        .gitFetch()
+        .then(() => refresh())
+        .catch(() => undefined);
+    }
   }, [workspace, refresh, loadHistory]);
 
   useEffect(() => {
@@ -335,8 +353,22 @@ export function SourceControlPanel({
           });
         } else if (code === 'COMMIT_BLOCKED') {
           pushToast({ kind: 'error', message: (error as Error).message });
+        } else if (code === 'PUSH_REJECTED') {
+          // Fetch before refreshing so `behind` becomes accurate and the pull
+          // action appears; otherwise the user is told to pull with no way to.
+          setLastPushFailed(true);
+          await api.gitFetch().catch(() => undefined);
+          await refresh();
+          pushToast({
+            kind: 'error',
+            message: `${(error as Error).message}（已获取远端最新状态，请先拉取再同步）`,
+          });
         } else if (code === 'AUTH_REQUIRED') {
-          pushToast({ kind: 'error', message: (error as Error).message });
+          window.dispatchEvent(
+            new CustomEvent('gp-connect-required', {
+              detail: { reason: (error as Error).message },
+            }),
+          );
         } else {
           setLastPushFailed(true);
           pushToast({ kind: 'error', message: `同步失败：${(error as Error).message}` });
@@ -367,10 +399,19 @@ export function SourceControlPanel({
     } catch (error) {
       // The commit is already created locally; never discard it.
       setLastPushFailed(true);
-      pushToast({
-        kind: 'error',
-        message: `推送失败（本地提交已保留，可点击「重试推送」）：${(error as Error).message}`,
-      });
+      const code = error instanceof api.CommandError ? error.code : '';
+      if (code === 'AUTH_REQUIRED') {
+        window.dispatchEvent(
+          new CustomEvent('gp-connect-required', {
+            detail: { reason: (error as Error).message },
+          }),
+        );
+      } else {
+        pushToast({
+          kind: 'error',
+          message: `推送失败（本地提交已保留，可点击「重试推送」）：${(error as Error).message}`,
+        });
+      }
     } finally {
       setBusy(false);
       await refresh();
@@ -391,7 +432,22 @@ export function SourceControlPanel({
       pushToast({ kind: 'success', message: result.message });
     } catch (error) {
       setLastPushFailed(true);
-      pushToast({ kind: 'error', message: (error as Error).message });
+      const code = error instanceof api.CommandError ? error.code : '';
+      if (code === 'AUTH_REQUIRED') {
+        window.dispatchEvent(
+          new CustomEvent('gp-connect-required', {
+            detail: { reason: (error as Error).message },
+          }),
+        );
+      } else if (code === 'PUSH_REJECTED') {
+        await api.gitFetch().catch(() => undefined);
+        pushToast({
+          kind: 'error',
+          message: `${(error as Error).message}（已获取远端最新状态，请先拉取）`,
+        });
+      } else {
+        pushToast({ kind: 'error', message: (error as Error).message });
+      }
     } finally {
       setBusy(false);
       await refresh();
@@ -422,11 +478,44 @@ export function SourceControlPanel({
       window.dispatchEvent(new CustomEvent('gp-reload-clean-tabs'));
       window.dispatchEvent(new CustomEvent('gp-refresh-tree'));
     } catch (error) {
-      pushToast({ kind: 'error', message: (error as Error).message });
+      const code = error instanceof api.CommandError ? error.code : '';
+      if (code === 'AUTH_REQUIRED') {
+        window.dispatchEvent(
+          new CustomEvent('gp-connect-required', {
+            detail: { reason: (error as Error).message },
+          }),
+        );
+      } else {
+        pushToast({ kind: 'error', message: (error as Error).message });
+      }
     } finally {
       setBusy(false);
       await refresh();
       await loadHistory();
+    }
+  };
+
+  /** Fetches remote refs without merging, so `behind` and push warnings are real. */
+  const handleFetch = async () => {
+    setBusy(true, '正在获取远端状态…');
+    try {
+      await api.gitFetch();
+      await refresh();
+      await loadHistory();
+      pushToast({ kind: 'success', message: '已获取远端最新状态' });
+    } catch (error) {
+      const code = error instanceof api.CommandError ? error.code : '';
+      if (code === 'AUTH_REQUIRED') {
+        window.dispatchEvent(
+          new CustomEvent('gp-connect-required', {
+            detail: { reason: (error as Error).message },
+          }),
+        );
+      } else {
+        pushToast({ kind: 'error', message: `获取远端状态失败：${(error as Error).message}` });
+      }
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -648,6 +737,16 @@ export function SourceControlPanel({
           disabled={busy}
         >
           <RefreshCw size={13} className={busy ? 'animate-spin' : ''} />
+        </button>
+        <button
+          className="flex items-center gap-0.5 rounded px-1 py-1 text-[10px]"
+          style={{ color: 'var(--gp-text-muted)' }}
+          title="获取远端最新状态（不合并）"
+          onClick={() => void handleFetch()}
+          disabled={busy}
+        >
+          <ArrowDown size={12} />
+          获取
         </button>
         <button
           className="rounded p-1"
@@ -981,6 +1080,20 @@ export function SourceControlPanel({
               先拉取再同步
             </button>
           )}
+
+          {publishMode &&
+            !((status?.behind ?? 0) > 0 || status?.state === 'behind' || status?.state === 'diverged') && (
+              <button
+                className="mb-1.5 flex w-full items-center justify-center gap-1 rounded-md border px-2 py-1.5 text-[11px] disabled:opacity-50"
+                style={{ borderColor: 'var(--gp-border)', color: 'var(--gp-text)' }}
+                disabled={busy}
+                onClick={() => void handlePull()}
+                title="从远端拉取更新（需要先保存所有文档）"
+              >
+                <ArrowDown size={12} />
+                拉取远程更新
+              </button>
+            )}
 
           <div className="flex items-center gap-1.5">
             {publishMode ? (

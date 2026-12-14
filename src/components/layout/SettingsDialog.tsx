@@ -1,4 +1,4 @@
-﻿import { useEffect, useState } from 'react';
+﻿import { useEffect, useRef, useState } from 'react';
 import {
   Info,
   Palette,
@@ -23,6 +23,8 @@ import * as api from '../../services/api';
 
 interface SettingsDialogProps {
   onClose: () => void;
+  /** Opens the on-demand account connection dialog. */
+  onOpenConnect?: () => void;
 }
 
 type Section = 'general' | 'appearance' | 'ai' | 'about';
@@ -34,7 +36,7 @@ const SECTIONS: { id: Section; label: string; icon: typeof Settings2 }[] = [
   { id: 'about', label: '关于', icon: Info },
 ];
 
-export function SettingsDialog({ onClose }: SettingsDialogProps) {
+export function SettingsDialog({ onClose, onOpenConnect }: SettingsDialogProps) {
   const settings = useAppStore((s) => s.settings);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const auth = useAppStore((s) => s.auth);
@@ -49,6 +51,25 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
   const [assetPlacement, setAssetPlacement] = useState<'repo' | 'alongside'>(
     settings.assetPlacement ?? 'repo',
   );
+  const [closeToTray, setCloseToTray] = useState(settings.closeToTray ?? true);
+  // Theme/layout are applied immediately (so the user can preview them). A
+  // cancel must put the original values back instead of leaving a half-applied
+  // appearance change behind.
+  const initialTheme = useRef(settings.theme);
+  const initialLayout = useRef(settings.editorLayout);
+
+  const cancel = () => {
+    if (
+      settings.theme !== initialTheme.current ||
+      settings.editorLayout !== initialLayout.current
+    ) {
+      void updateSettings({
+        theme: initialTheme.current,
+        editorLayout: initialLayout.current,
+      });
+    }
+    onClose();
+  };
 
   const save = async () => {
     const saved = await updateSettings({
@@ -57,14 +78,15 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
       editorFontSize: fontSize,
       editorSpellCheck: spellCheck,
       assetPlacement,
+      closeToTray,
     });
     if (saved) onClose();
   };
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35"
-      onClick={onClose}
+      className="fixed inset-x-0 bottom-0 top-12 z-50 flex items-center justify-center bg-black/35"
+      onClick={cancel}
     >
       <div
         role="dialog"
@@ -117,7 +139,7 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
             <button
               className="rounded p-1.5"
               style={{ color: 'var(--gp-text-muted)' }}
-              onClick={onClose}
+              onClick={cancel}
               title="关闭"
             >
               <X size={17} />
@@ -203,13 +225,27 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
                   </Row>
                 </Group>
 
+                <Group title="窗口">
+                  <Row
+                    label="关闭窗口时隐藏到托盘"
+                    description="关闭后应用继续在托盘运行；取消勾选则点击关闭即退出"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={closeToTray}
+                      onChange={(event) => setCloseToTray(event.target.checked)}
+                      style={{ accentColor: 'var(--gp-accent)' }}
+                    />
+                  </Row>
+                </Group>
+
                 <Group title="账号与连接">
                   {auth.accounts.length === 0 && (
                     <div
                       className="px-4 py-3 text-sm"
                       style={{ color: 'var(--gp-text-muted)' }}
                     >
-                      尚未登录任何平台。请关闭设置后在登录页连接 GitHub 或 Gitee。
+                      尚未连接任何平台。不连接也可以继续编辑本地文稿。
                     </div>
                   )}
                   {auth.accounts.map((account) => (
@@ -239,17 +275,28 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
                           style={{ borderColor: 'var(--gp-border)', color: 'var(--gp-text)' }}
                           onClick={() => void logout(account.provider, account.login)}
                         >
-                          退出
+                          断开
                         </button>
                       </div>
                   ))}
 
-                  <div
-                    className="px-4 py-3 text-[13px] leading-relaxed"
-                    style={{ color: 'var(--gp-text-muted)' }}
-                  >
-                    GitHub 登录由系统 Git Credential Manager 管理；Gitee 使用私人令牌。
-                    如需连接其他平台，请关闭设置后在登录页操作。
+                  <div className="flex items-center justify-between gap-2 px-4 py-3">
+                    <div
+                      className="text-[13px] leading-relaxed"
+                      style={{ color: 'var(--gp-text-muted)' }}
+                    >
+                      GitHub 由系统 Git Credential Manager 授权；Gitee 使用私人令牌。
+                      凭据只保存在系统安全存储中。
+                    </div>
+                    {onOpenConnect && (
+                      <button
+                        className="shrink-0 rounded border px-2.5 py-1.5 text-[13px]"
+                        style={{ borderColor: 'var(--gp-border)', color: 'var(--gp-text)' }}
+                        onClick={onOpenConnect}
+                      >
+                        连接账号
+                      </button>
+                    )}
                   </div>
                 </Group>
               </div>
@@ -332,7 +379,7 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
 
             {section === 'about' && (
               <AboutSection
-                version="0.1.1"
+                version="0.1.3"
                 user={auth.account?.login ?? null}
                 workspace={workspace?.root ?? null}
               />
@@ -347,7 +394,7 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
               <button
                 className="rounded px-4 py-2 text-sm"
                 style={{ color: 'var(--gp-text-muted)' }}
-                onClick={onClose}
+                onClick={cancel}
               >
                 取消
               </button>
@@ -1208,7 +1255,7 @@ function AboutSection({
           ) : (
             <span className="flex items-center gap-1 text-sm" style={{ color: 'var(--gp-text-muted)' }}>
               <AlertCircle size={12} />
-              未登录
+              未连接
             </span>
           )}
         </Row>
@@ -1247,14 +1294,14 @@ function AboutSection({
             style={{ borderColor: 'var(--gp-border)', color: 'var(--gp-text)' }}
             onClick={() =>
               void api
-                .openInBrowser('https://github.com')
+                .openInBrowser('https://github.com/Yt-nn/GitPaper')
                 .catch((error: Error) =>
                   pushToast({ kind: 'error', message: error.message }),
                 )
             }
           >
             <Globe size={11} />
-            访问
+            github.com/Yt-nn/GitPaper
             <ExternalLink size={10} />
           </button>
         </Row>

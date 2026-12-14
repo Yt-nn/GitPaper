@@ -6,13 +6,13 @@ A lightweight WYSIWYG Markdown desktop editor for GitHub.
 
 **Write like Feishu. Store like GitHub.**
 
-Sign in with GitHub to browse, create, and clone repositories, write Markdown locally in a WYSIWYG canvas, and publish with one button. No Git commands, no switching between source and preview.
+Connect GitHub to browse, create, and clone repositories, write Markdown locally in a WYSIWYG canvas, and publish with one button. No Git commands, no switching between source and preview.
 
-![GitPaper sign-in screen](docs/screenshots/editor.png)
+![GitPaper editor](docs/screenshots/editor.png)
 
 ## Features
 
-- **Repositories**: GitHub / Gitee sign-in, browse, create and clone repositories, open local workspaces
+- **Repositories**: GitHub / Gitee connection, browse, create and clone repositories, open local workspaces
 - **Writing**: WYSIWYG Markdown, GFM, tables, task lists, code highlighting, math
 - **Documents**: multiple tabs, autosave, outline, find and replace, drag-and-drop or paste images
 - **Publishing**: review → commit → push, section-level diff, broken-link, secret and deletion checks
@@ -39,12 +39,12 @@ Common commands:
 | Command | Purpose |
 | --- | --- |
 | `npm run dev` | Start the frontend only |
-| `npm test` | Frontend tests (176 cases) |
+| `npm test` | Frontend tests (182 cases) |
 | `npm run build` | Type-check and build for production |
 | `npm run tauri build` | Build the NSIS installer |
-| `cargo test --manifest-path src-tauri/Cargo.toml --lib` | Rust unit tests (58 cases) |
+| `cargo test --manifest-path src-tauri/Cargo.toml --lib` | Rust unit tests (60 cases) |
 
-## Sign-in and AI
+## Connection and AI
 
 - GitHub: reuses Git Credential Manager. No OAuth app is required.
 - Gitee: paste a personal access token; it is stored in Windows Credential Manager.

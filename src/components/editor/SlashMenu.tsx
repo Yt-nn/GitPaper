@@ -23,6 +23,7 @@ import {
 import { slashPluginKey } from '../../editor/extensions/slash-command';
 import { insertCallout } from '../../editor/extensions/callout';
 import { insertDetails } from '../../editor/extensions/details';
+import { toggleOrderedListContinue } from '../../editor/list-commands';
 
 interface SlashMenuProps {
   editor: Editor | null;
@@ -101,7 +102,7 @@ export function SlashMenu({ editor, onInsertReminder, onInsertMath, onInsertImag
         hint: '1. 列表',
         keywords: 'ordered list ol 数字',
         icon: ListOrdered,
-        run: (instance) => instance.chain().focus().toggleOrderedList().run(),
+        run: (instance) => toggleOrderedListContinue(instance),
       },
       {
         id: 'task',

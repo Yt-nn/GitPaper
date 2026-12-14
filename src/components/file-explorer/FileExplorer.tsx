@@ -28,8 +28,8 @@ import { CommandError } from '../../services/api';
 import { useAppStore } from '../../stores/app-store';
 import { useDocumentStore } from '../../stores/document-store';
 import { fileKind, extensionOf } from '../../utils/file-kind';
-import { GP_REPO_PATH_MIME, bytesToBase64, pasteFileName } from '../../editor/image-insert';
-import { MAX_ASSET_BYTES } from '../../editor/pending-images';
+import { importExternalFiles as importFilesFromOS } from '../../utils/import-files';
+import { GP_REPO_PATH_MIME } from '../../editor/image-insert';
 
 interface FileExplorerProps {
   onOpenFile: (path: string) => void;
@@ -260,48 +260,21 @@ export function FileExplorer({ onOpenFile }: FileExplorerProps) {
   };
 
   const importExternalFiles = async (files: FileList | File[], toDir: string) => {
-    const list = Array.from(files);
-    if (list.length === 0) return;
-    let ok = 0;
-    for (const file of list) {
-      const kind = fileKind(file.name);
-      const allowed =
-        kind === 'image' ||
-        kind === 'markdown' ||
-        file.type.startsWith('image/') ||
-        (showAllFiles && (kind === 'text' || kind === 'pdf'));
-      if (!allowed) {
-        pushToast({
-          kind: 'info',
-          message: `已跳过 ${file.name}（仅导入图片/Markdown${showAllFiles ? '/文本' : ''}）`,
-        });
-        continue;
-      }
-      if (file.size > MAX_ASSET_BYTES) {
-        pushToast({ kind: 'error', message: `${file.name} 超过 64MB，已跳过` });
-        continue;
-      }
-      try {
-        const buffer = await file.arrayBuffer();
-        const name =
-          kind === 'image' || file.type.startsWith('image/')
-            ? pasteFileName(file)
-            : file.name || 'file.bin';
-        await api.workspaceSaveAsset(name, bytesToBase64(new Uint8Array(buffer)), toDir);
-        ok += 1;
-      } catch (error) {
-        pushToast({
-          kind: 'error',
-          message: `导入 ${file.name} 失败：${(error as Error).message}`,
-        });
-      }
+    const outcome = await importFilesFromOS(files, toDir, showAllFiles);
+    for (const skipped of outcome.skipped) {
+      pushToast({ kind: 'info', message: `已跳过 ${skipped.name}（${skipped.reason}）` });
     }
-    if (ok > 0) {
+    for (const failed of outcome.failed) {
+      pushToast({ kind: 'error', message: `导入 ${failed.name} 失败：${failed.reason}` });
+    }
+    if (outcome.imported.length > 0) {
       await refresh();
       if (toDir) setExpanded((prev) => new Set(prev).add(toDir));
       pushToast({
         kind: 'success',
-        message: toDir ? `已导入 ${ok} 个文件到 ${toDir}` : `已导入 ${ok} 个文件到仓库根目录`,
+        message: `已导入 ${outcome.imported.length} 个文件${
+          toDir ? `到 ${toDir}` : '到仓库根目录'
+        }`,
       });
     }
   };
@@ -627,7 +600,7 @@ export function FileExplorer({ onOpenFile }: FileExplorerProps) {
       </div>
 
       <div
-        className="flex-1 overflow-auto pb-2"
+        className="flex-1 overflow-y-auto overflow-x-hidden pb-2"
         style={{
           outline: dropTarget === '' ? '1px dashed var(--gp-accent)' : undefined,
           background: dropTarget === '' ? 'var(--gp-accent-soft)' : undefined,

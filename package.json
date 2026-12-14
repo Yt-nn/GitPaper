@@ -1,7 +1,7 @@
 {
   "name": "gitpaper",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.3",
   "description": "A lightweight WYSIWYG Markdown editor for GitHub.",
   "license": "MIT",
   "author": "GitPaper contributors",

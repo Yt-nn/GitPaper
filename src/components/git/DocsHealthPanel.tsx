@@ -62,6 +62,7 @@ export function DocsHealthPanel({
   const [tab, setTab] = useState<'issues' | 'docs' | 'fixes'>('issues');
   const [expandedDoc, setExpandedDoc] = useState<string | null>(null);
   const [cleaningOrphans, setCleaningOrphans] = useState(false);
+  const [rebuilding, setRebuilding] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -79,6 +80,36 @@ export function DocsHealthPanel({
   useEffect(() => {
     void load();
   }, [load]);
+
+  // The index is built in the background after a workspace opens. Refresh the
+  // report when it completes (or when the build fails) so the panel does not
+  // keep showing "0 篇文档 / 100 分" forever.
+  useEffect(() => {
+    const unlistenReady = listen('repo-index-ready', () => void load()).catch(() => null);
+    const unlistenFailed = listen<string>('repo-index-failed', (event) => {
+      setError(`索引构建失败：${event.payload}`);
+      void load();
+    }).catch(() => null);
+    return () => {
+      void unlistenReady.then((fn) => fn?.());
+      void unlistenFailed.then((fn) => fn?.());
+    };
+  }, [load]);
+
+  const rebuildIndex = async () => {
+    setRebuilding(true);
+    setError(null);
+    try {
+      await api.repoIndexBuild();
+      setFixes([]);
+      await load();
+      if (tab === 'fixes') await loadFixes();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setRebuilding(false);
+    }
+  };
 
   // Re-scan when files change on disk. The panel stays open while the user
   // fixes issues, so a one-shot report would keep showing problems that are
@@ -124,6 +155,14 @@ export function DocsHealthPanel({
     return map;
   }, [report]);
 
+  // Orphan-asset results are meaningless until every document is indexed.
+  const issuesForDisplay = useMemo(() => {
+    if (!report) return [];
+    return report.indexReady
+      ? report.issues
+      : report.issues.filter((issue) => issue.kind !== 'orphan_asset');
+  }, [report]);
+
   const orphanPaths = useMemo(
     () =>
       (report?.issues ?? [])
@@ -133,6 +172,13 @@ export function DocsHealthPanel({
   );
 
   const cleanOrphans = async () => {
+    if (!report?.indexReady) {
+      pushToast({
+        kind: 'error',
+        message: '文档索引尚未就绪，为避免误删仍被引用的图片，清理已暂缓',
+      });
+      return;
+    }
     if (orphanPaths.length === 0) return;
     setCleaningOrphans(true);
     try {
@@ -147,6 +193,12 @@ export function DocsHealthPanel({
         });
         return;
       }
+      const confirmed = await api.dialogConfirm(
+        '清理未引用图片',
+        `将删除 ${safe.length} 个没有在 Markdown 文档中找到引用的图片文件。\n\n` +
+          '注意：静态站点 HTML、脚本或其他工具中的引用不会被识别。删除会直接作用于磁盘，未提交时可通过 Git 恢复。确定继续吗？',
+      );
+      if (!confirmed) return;
       const deleted = await api.workspaceDeleteOrphanAssets(safe, [...liveRefs]);
       const skipped = orphanPaths.length - safe.length;
       pushToast({
@@ -167,21 +219,40 @@ export function DocsHealthPanel({
 
   const applyFix = async (fix: HealthFix) => {
     try {
+      let target = fix;
       // An open tab with unsaved edits would be silently overwritten: the fix
-      // writes the whole file, and the tab's next auto-save would then write
-      // its stale in-memory copy back over the fix. Save first, then reload.
+      // is a whole-file snapshot, so save first and regenerate it from the new
+      // disk state before writing.
       const tab = useDocumentStore.getState().tabs.find((t) => t.path === fix.path);
       if (tab?.dirty) {
         await useDocumentStore.getState().saveDocument(fix.path);
+        const refreshed = await api.docsHealthFixes();
+        setFixes(refreshed);
+        const match = refreshed.find((item) => item.id === fix.id);
+        if (!match) {
+          pushToast({
+            kind: 'info',
+            message: '文档已更新，这项修复不再需要',
+          });
+          await load();
+          return;
+        }
+        target = match;
       }
 
-      await api.markdownWrite(fix.path, fix.content);
+      // The mtime acts as an optimistic lock: if the file changed after this
+      // fix snapshot was generated, the backend refuses instead of clobbering
+      // the newer content.
+      await api.markdownWrite(target.path, target.content, target.modifiedAt);
       // Reload rather than open: `openDocument` returns early for an existing
       // tab, so the editor would keep showing the pre-fix content.
-      await useDocumentStore.getState().reloadDocument(fix.path);
-      pushToast({ kind: 'success', message: `已应用：${fix.label}` });
-      setFixes((prev) => prev.filter((f) => f.id !== fix.id));
+      await useDocumentStore.getState().reloadDocument(target.path);
+      pushToast({ kind: 'success', message: `已应用：${target.label}` });
+      // Fixes are whole-file snapshots. Regenerate them after every apply so a
+      // second fix for the same file cannot roll the first one back.
+      setFixes([]);
       await load();
+      await loadFixes();
     } catch (err) {
       pushToast({ kind: 'error', message: `应用修复失败：${(err as Error).message}` });
     }
@@ -212,6 +283,16 @@ export function DocsHealthPanel({
               </div>
             )}
           </div>
+          <button
+            type="button"
+            className="rounded px-2 py-1 text-[10px]"
+            style={{ color: 'var(--gp-text-muted)', border: '1px solid var(--gp-border)' }}
+            title="重新扫描整个仓库并建立文档索引"
+            disabled={loading || rebuilding}
+            onClick={() => void rebuildIndex()}
+          >
+            {rebuilding ? '索引中…' : '重建索引'}
+          </button>
           <button
             type="button"
             className="rounded p-1.5"
@@ -262,28 +343,36 @@ export function DocsHealthPanel({
                   className="text-2xl font-semibold"
                   style={{ color: scoreColor(report.score) }}
                 >
-                  {report.score}
+                  {report.indexReady ? report.score : '—'}
                 </span>
                 <span className="text-[11px]" style={{ color: 'var(--gp-text-muted)' }}>
                   / 100
                 </span>
               </div>
               <div className="min-w-0 flex-1 text-[11px]" style={{ color: 'var(--gp-text-muted)' }}>
-                {report.docsCount} 篇文档
-                {report.errors > 0 && (
-                  <span style={{ color: 'var(--gp-danger)' }}> · {report.errors} 个错误</span>
-                )}
-                {report.warnings > 0 && (
-                  <span style={{ color: 'var(--gp-warning)' }}> · {report.warnings} 个提醒</span>
-                )}
-                {orphanPaths.length > 0 && (
-                  <span> · {orphanPaths.length} 个未引用图片</span>
-                )}
-                {report.errors === 0 && report.warnings === 0 && orphanPaths.length === 0 && (
-                  <span style={{ color: 'var(--gp-success)' }}> · 没有发现问题</span>
+                {!report.indexReady ? (
+                  <span style={{ color: 'var(--gp-warning)' }}>
+                    正在建立文档索引，统计与清理暂不可用…
+                  </span>
+                ) : (
+                  <>
+                    {report.docsCount} 篇文档
+                    {report.errors > 0 && (
+                      <span style={{ color: 'var(--gp-danger)' }}> · {report.errors} 个错误</span>
+                    )}
+                    {report.warnings > 0 && (
+                      <span style={{ color: 'var(--gp-warning)' }}> · {report.warnings} 个提醒</span>
+                    )}
+                    {orphanPaths.length > 0 && (
+                      <span> · {orphanPaths.length} 个未引用图片</span>
+                    )}
+                    {report.errors === 0 && report.warnings === 0 && orphanPaths.length === 0 && (
+                      <span style={{ color: 'var(--gp-success)' }}> · 没有发现问题</span>
+                    )}
+                  </>
                 )}
               </div>
-              {orphanPaths.length > 0 && (
+              {report.indexReady && orphanPaths.length > 0 && (
                 <button
                   type="button"
                   className="shrink-0 rounded px-2 py-1 text-[11px]"
@@ -305,7 +394,7 @@ export function DocsHealthPanel({
             >
               <TabButton
                 active={tab === 'issues'}
-                label={`问题 ${report.issues.length}`}
+                label={`问题 ${issuesForDisplay.length}`}
                 onClick={() => setTab('issues')}
               />
               <TabButton
@@ -326,7 +415,7 @@ export function DocsHealthPanel({
             <div className="min-h-0 flex-1 overflow-auto">
               {tab === 'issues' && (
                 <IssueList
-                  issues={report.issues}
+                  issues={issuesForDisplay}
                   onOpenFile={onOpenFile}
                 />
               )}
@@ -359,7 +448,7 @@ export function DocsHealthPanel({
 
   return (
     <div
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/35"
+      className="fixed inset-x-0 bottom-0 top-12 z-[70] flex items-center justify-center bg-black/35"
       onClick={onClose}
     >
       {panel}

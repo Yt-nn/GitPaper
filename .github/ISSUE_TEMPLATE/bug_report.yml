@@ -48,7 +48,7 @@ body:
     attributes:
       label: 环境
       description: Windows 版本、GitPaper 版本、WebView2 版本
-      placeholder: Windows 11 24H2 / GitPaper 0.1.1
+      placeholder: Windows 11 24H2 / GitPaper 0.1.2
     validations:
       required: true
 

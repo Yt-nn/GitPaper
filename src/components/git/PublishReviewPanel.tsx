@@ -14,6 +14,8 @@ import {
   ShieldAlert,
   Sparkles,
   XCircle,
+  EyeOff,
+  Undo2,
 } from 'lucide-react';
 import type {
   FileReview,
@@ -26,6 +28,11 @@ import type {
 import * as api from '../../services/api';
 import { useAppStore } from '../../stores/app-store';
 import { useAiStore } from '../../stores/ai-store';
+import {
+  loadIgnoredReviewKeys,
+  reviewIssueKey,
+  saveIgnoredReviewKeys,
+} from '../../utils/review-ignore';
 
 interface PublishReviewPanelProps {
   /** Called when the user clicks a file or section to inspect it. */
@@ -70,6 +77,7 @@ export function PublishReviewPanel({
   onSummary,
 }: PublishReviewPanelProps) {
   const pushToast = useAppStore((s) => s.pushToast);
+  const workspaceRoot = useAppStore((s) => s.workspace?.root ?? null);
   const aiConfig = useAiStore((s) => s.config);
   const loadAiConfig = useAiStore((s) => s.loadConfig);
 
@@ -80,6 +88,46 @@ export function PublishReviewPanel({
   const [issuesOpen, setIssuesOpen] = useState(true);
   const [summary, setSummary] = useState<string | null>(null);
   const [summarizing, setSummarizing] = useState(false);
+  const [ignoredKeys, setIgnoredKeys] = useState<Set<string>>(new Set());
+
+  // The parent passes an inline callback, so depending on it directly makes
+  // `load` change every render; the load effect would then call the backend in
+  // a loop and freeze the publish panel. Keep it behind a ref instead.
+  const onSummaryRef = useRef(onSummary);
+  onSummaryRef.current = onSummary;
+  const ignoredKeysRef = useRef(ignoredKeys);
+  ignoredKeysRef.current = ignoredKeys;
+  const reviewRef = useRef<PublishReview | null>(review);
+  reviewRef.current = review;
+
+  const reportSummary = useCallback(
+    (result: PublishReview | null, ignored: Set<string>) => {
+      const visible = (result?.issues ?? []).filter(
+        (issue) => !ignored.has(reviewIssueKey(issue)),
+      );
+      onSummaryRef.current?.({
+        errors: visible.filter((issue) => issue.severity === 'error').length,
+        warnings: visible.filter((issue) => issue.severity === 'warning').length,
+      });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    setIgnoredKeys(new Set());
+    ignoredKeysRef.current = new Set();
+    void loadIgnoredReviewKeys(workspaceRoot).then((keys) => {
+      if (cancelled) return;
+      ignoredKeysRef.current = keys;
+      setIgnoredKeys(keys);
+      // The review may already be loaded; refresh the gate with the real keys.
+      reportSummary(reviewRef.current, keys);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceRoot, reportSummary]);
 
   useEffect(() => {
     void loadAiConfig();
@@ -91,10 +139,8 @@ export function PublishReviewPanel({
     try {
       const result = await api.publishReview();
       setReview(result);
-      onSummary?.({
-        errors: result.summary.errors,
-        warnings: result.summary.warnings,
-      });
+      reviewRef.current = result;
+      reportSummary(result, ignoredKeysRef.current);
       // Expand the first few files so the panel is useful without a click.
       setExpanded(new Set(result.files.slice(0, 3).map((f) => f.path)));
     } catch (err) {
@@ -102,7 +148,7 @@ export function PublishReviewPanel({
     } finally {
       setLoading(false);
     }
-  }, [onSummary]);
+  }, []);
 
   useEffect(() => {
     void load();
@@ -142,15 +188,81 @@ export function PublishReviewPanel({
     });
   };
 
+  const visibleReview = useMemo(() => {
+    if (!review) return null;
+    const issues = review.issues.filter((issue) => !ignoredKeys.has(reviewIssueKey(issue)));
+    return {
+      ...review,
+      issues,
+      summary: {
+        ...review.summary,
+        errors: issues.filter((issue) => issue.severity === 'error').length,
+        warnings: issues.filter((issue) => issue.severity === 'warning').length,
+      },
+    };
+  }, [review, ignoredKeys]);
+
   const issuesByPath = useMemo(() => {
     const map = new Map<string, ReviewIssue[]>();
-    for (const issue of review?.issues ?? []) {
+    for (const issue of visibleReview?.issues ?? []) {
       const list = map.get(issue.path) ?? [];
       list.push(issue);
       map.set(issue.path, list);
     }
     return map;
-  }, [review]);
+  }, [visibleReview]);
+
+  const ignoredCount = (review?.issues.length ?? 0) - (visibleReview?.issues.length ?? 0);
+
+  const ignoreIssue = (issue: ReviewIssue) => {
+    if (!workspaceRoot) return;
+    // Use the ref so two quick clicks cannot overwrite each other with a stale
+    // state snapshot.
+    const next = new Set(ignoredKeysRef.current).add(reviewIssueKey(issue));
+    ignoredKeysRef.current = next;
+    setIgnoredKeys(next);
+    void saveIgnoredReviewKeys(workspaceRoot, next);
+    reportSummary(reviewRef.current, next);
+    pushToast({
+      kind: 'info',
+      message: '已忽略这项检查，可在「发布检查」上方恢复',
+    });
+  };
+
+  const restoreIgnored = () => {
+    if (!workspaceRoot) return;
+    const empty = new Set<string>();
+    ignoredKeysRef.current = empty;
+    setIgnoredKeys(empty);
+    void saveIgnoredReviewKeys(workspaceRoot, empty);
+    onSummaryRef.current?.({
+      errors: reviewRef.current?.summary.errors ?? 0,
+      warnings: reviewRef.current?.summary.warnings ?? 0,
+    });
+  };
+
+  const openIssue = (issue: ReviewIssue) => {
+    onOpenFile(issue.path);
+    if (issue.line == null) return;
+
+    // The editor mounts lazily after the tab opens, so retry briefly. Each
+    // listener marks `handled` once it has located the line.
+    const detail = {
+      path: issue.path,
+      line: issue.line,
+      kind: issue.kind,
+      message: issue.message,
+      detail: issue.detail,
+      handled: false,
+    };
+    const dispatch = () => {
+      if (detail.handled) return;
+      window.dispatchEvent(new CustomEvent('gp-jump-source-line', { detail }));
+    };
+    window.setTimeout(dispatch, 80);
+    window.setTimeout(dispatch, 350);
+    window.setTimeout(dispatch, 900);
+  };
 
   const generateSummary = async () => {
     if (!review || review.files.length === 0) return;
@@ -167,7 +279,7 @@ export function PublishReviewPanel({
     }
   };
 
-  const blocking = (review?.summary.errors ?? 0) > 0;
+  const blocking = (visibleReview?.summary.errors ?? 0) > 0;
 
   return (
     <div className="flex h-full flex-col" style={{ background: 'var(--gp-bg-muted)' }}>
@@ -212,9 +324,9 @@ export function PublishReviewPanel({
         </div>
       )}
 
-      {review && (
+      {visibleReview && (
         <div className="min-h-0 flex-1 overflow-auto">
-          <SummaryBar review={review} />
+          <SummaryBar review={visibleReview} />
 
           {/* Issues */}
           <div className="border-b" style={{ borderColor: 'var(--gp-border)' }}>
@@ -226,7 +338,7 @@ export function PublishReviewPanel({
             >
               {issuesOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
               发布检查
-              {review.issues.length > 0 && (
+              {visibleReview.issues.length > 0 && (
                 <span
                   className="ml-1 rounded px-1 text-[10px]"
                   style={{
@@ -236,14 +348,32 @@ export function PublishReviewPanel({
                     color: blocking ? 'var(--gp-danger)' : 'var(--gp-warning)',
                   }}
                 >
-                  {review.issues.length}
+                  {visibleReview.issues.length}
                 </span>
               )}
             </button>
 
             {issuesOpen && (
               <div className="pb-1">
-                {review.issues.length === 0 ? (
+                {ignoredCount > 0 && (
+                  <div
+                    className="flex items-center gap-1 px-3 pb-1 text-[10px]"
+                    style={{ color: 'var(--gp-text-muted)' }}
+                  >
+                    <EyeOff size={10} />
+                    已忽略 {ignoredCount} 项
+                    <button
+                      type="button"
+                      className="ml-1 flex items-center gap-0.5 underline"
+                      style={{ color: 'var(--gp-accent)' }}
+                      onClick={restoreIgnored}
+                    >
+                      <Undo2 size={10} />
+                      恢复
+                    </button>
+                  </div>
+                )}
+                {visibleReview.issues.length === 0 ? (
                   <div
                     className="flex items-center gap-1.5 px-3 py-2 text-[11px]"
                     style={{ color: 'var(--gp-success)' }}
@@ -252,11 +382,12 @@ export function PublishReviewPanel({
                     没有发现问题
                   </div>
                 ) : (
-                  review.issues.map((issue) => (
+                  visibleReview.issues.map((issue) => (
                     <IssueRow
                       key={issue.id}
                       issue={issue}
-                      onOpen={() => onOpenFile(issue.path)}
+                      onOpen={() => openIssue(issue)}
+                      onIgnore={() => ignoreIssue(issue)}
                     />
                   ))
                 )}
@@ -268,15 +399,15 @@ export function PublishReviewPanel({
           <div className="px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wide"
             style={{ color: 'var(--gp-text-muted)' }}
           >
-            改动文件 · {review.files.length}
+            改动文件 · {visibleReview.files.length}
           </div>
 
-          {review.files.length === 0 ? (
+          {visibleReview.files.length === 0 ? (
             <div className="px-3 py-2 text-[11px]" style={{ color: 'var(--gp-text-muted)' }}>
               没有未提交的修改
             </div>
           ) : (
-            review.files.map((file) => (
+            visibleReview.files.map((file) => (
               <FileRow
                 key={file.path}
                 file={file}
@@ -289,7 +420,7 @@ export function PublishReviewPanel({
           )}
 
           {/* AI summary */}
-          {aiConfig?.enabled && review.files.length > 0 && (
+          {aiConfig?.enabled && visibleReview.files.length > 0 && (
             <div className="border-t px-3 py-2" style={{ borderColor: 'var(--gp-border)' }}>
               <div className="mb-1 flex items-center justify-between">
                 <span className="text-[11px]" style={{ color: 'var(--gp-text-muted)' }}>
@@ -330,10 +461,10 @@ export function PublishReviewPanel({
                     onClick={() =>
                       onPublish({
                         message: summary,
-                        summary: review
+                        summary: visibleReview
                           ? {
-                              errors: review.summary.errors,
-                              warnings: review.summary.warnings,
+                              errors: visibleReview.summary.errors,
+                              warnings: visibleReview.summary.warnings,
                             }
                           : undefined,
                       })
@@ -357,15 +488,15 @@ export function PublishReviewPanel({
           type="button"
           className="w-full rounded-md px-2 py-2 text-xs font-medium text-white disabled:opacity-50"
           style={{ background: blocking ? 'var(--gp-text-muted)' : 'var(--gp-accent)' }}
-          disabled={blocking || (review?.files.length ?? 0) === 0}
-          title={blocking ? '请先处理发布检查中的错误' : '进入同步说明'}
+          disabled={blocking || (visibleReview?.files.length ?? 0) === 0}
+          title={blocking ? '请先处理发布检查中的错误（误报可忽略）' : '进入同步说明'}
           onClick={() =>
             onPublish({
               message: summary ?? undefined,
-              summary: review
+              summary: visibleReview
                 ? {
-                    errors: review.summary.errors,
-                    warnings: review.summary.warnings,
+                    errors: visibleReview.summary.errors,
+                    warnings: visibleReview.summary.warnings,
                   }
                 : undefined,
             })
@@ -402,27 +533,46 @@ function SummaryBar({ review }: { review: PublishReview }) {
   );
 }
 
-function IssueRow({ issue, onOpen }: { issue: ReviewIssue; onOpen: () => void }) {
+function IssueRow({
+  issue,
+  onOpen,
+  onIgnore,
+}: {
+  issue: ReviewIssue;
+  onOpen: () => void;
+  onIgnore: () => void;
+}) {
   const meta = SEVERITY_META[issue.severity];
   const Icon = meta.icon;
   return (
-    <button
-      type="button"
-      className="flex w-full items-start gap-1.5 px-3 py-1 text-left"
-      onClick={onOpen}
-      title={issue.detail ?? issue.message}
-    >
-      <Icon size={11} style={{ color: meta.color, marginTop: 2, flexShrink: 0 }} />
-      <div className="min-w-0 flex-1">
-        <div className="text-[11px]" style={{ color: 'var(--gp-text)' }}>
-          {issue.message}
+    <div className="group flex w-full items-start gap-1.5 px-3 py-1">
+      <button
+        type="button"
+        className="flex min-w-0 flex-1 items-start gap-1.5 text-left"
+        onClick={onOpen}
+        title={issue.detail ?? issue.message}
+      >
+        <Icon size={11} style={{ color: meta.color, marginTop: 2, flexShrink: 0 }} />
+        <div className="min-w-0 flex-1">
+          <div className="text-[11px]" style={{ color: 'var(--gp-text)' }}>
+            {issue.message}
+          </div>
+          <div className="truncate text-[10px]" style={{ color: 'var(--gp-text-muted)' }}>
+            {issue.path}
+            {issue.line ? `:${issue.line}` : ''}
+          </div>
         </div>
-        <div className="truncate text-[10px]" style={{ color: 'var(--gp-text-muted)' }}>
-          {issue.path}
-          {issue.line ? `:${issue.line}` : ''}
-        </div>
-      </div>
-    </button>
+      </button>
+      <button
+        type="button"
+        className="shrink-0 rounded p-0.5 opacity-50 transition-opacity group-hover:opacity-100"
+        style={{ color: 'var(--gp-text-muted)' }}
+        title="忽略此项（仅记在本机，不修改仓库；误报可随时恢复）"
+        onClick={onIgnore}
+      >
+        <EyeOff size={11} />
+      </button>
+    </div>
   );
 }
 

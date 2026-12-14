@@ -103,6 +103,8 @@ export type GitFileStatusKind =
 export interface GitFileStatus {
   path: string;
   oldPath: string | null;
+  /** Every intermediate old path of a staged-then-worktree rename. */
+  oldPaths?: string[];
   status: GitFileStatusKind;
   staged: boolean;
   /** Working tree changes not represented in the index yet. */
@@ -133,6 +135,8 @@ export interface CommitRequest {
   message: string;
   paths: string[];
   stageAll: boolean;
+  /** Review issue keys the user explicitly judged as false positives. */
+  ignoredReviewKeys?: string[];
 }
 
 export interface CommitResult {
@@ -258,6 +262,8 @@ export interface AppSettings {
   editorSpellCheck: boolean;
   /** Hide chrome for immersive writing. */
   focusMode: boolean;
+  /** Close button hides to the system tray instead of quitting. */
+  closeToTray: boolean;
   /** Typography density preset for the writing canvas. */
   editorLayout: EditorLayoutPreset;
   /** Pasted images: `repo` → assets/images, `alongside` → next to the doc. */
@@ -457,6 +463,8 @@ export interface HealthReport {
   warnings: number;
   docsCount: number;
   builtAt: number;
+  /** False while the Markdown index is still being built. */
+  indexReady: boolean;
 }
 
 export interface HealthFix {
@@ -467,6 +475,8 @@ export interface HealthFix {
   /** Full file content after the fix. */
   content: string;
   changedLines: number;
+  /** File mtime when the fix was generated, used as an optimistic lock. */
+  modifiedAt: number | null;
 }
 
 
@@ -507,4 +517,6 @@ export interface ReminderView {
   notifiedAt: number | null;
   snoozedUntil: number | null;
   dismissedAt: number | null;
+  /** Archived automatically because it stayed overdue after a notification. */
+  autoDismissed: boolean;
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { EditorContent, useEditor, type Editor } from '@tiptap/react';
 import { TextSelection } from '@tiptap/pm/state';
+import { DOMParser as PMDOMParser } from '@tiptap/pm/model';
 import StarterKit from '@tiptap/starter-kit';
 import Link from '@tiptap/extension-link';
 import { Placeholder } from '@tiptap/extensions';
@@ -19,13 +20,18 @@ import { Highlight } from '../../editor/extensions/highlight';
 import { FindExtension, findPluginKey } from '../../editor/extensions/find';
 import { ReminderExtension } from '../../editor/extensions/reminder';
 import { SlashCommand } from '../../editor/extensions/slash-command';
+import { isWordHtml, normalizeWordHtml } from '../../editor/word-paste';
 import { MarkdownInputRules } from '../../editor/extensions/input-rules';
+import { TabKeymap } from '../../editor/extensions/tab-keymap';
+import { ClipboardMarkdown, readInternalCopy } from '../../editor/extensions/clipboard';
+import { ClipboardImageCache } from '../../editor/extensions/clipboard-images';
 import { Callout } from '../../editor/extensions/callout';
 import { Details, DetailsSummary } from '../../editor/extensions/details';
 import { AiGhost, setAiGhost } from '../../editor/extensions/ai-ghost';
 import type { PMDoc, PMNode } from '../../editor/types';
 import type { AiScene } from '../../types';
 import { parseMarkdown } from '../../editor/markdown-parser';
+import { serializeMarkdown } from '../../editor/markdown-serializer';
 import { toDocumentRelative } from '../../editor/asset-path';
 import {
   GP_REPO_PATH_MIME,
@@ -112,6 +118,126 @@ function caretAnchor(editor: Editor | null): { top: number; left: number } {
   const { from } = editor.state.selection;
   const coords = editor.view.coordsAtPos(from);
   return { top: coords.bottom, left: coords.left };
+}
+
+interface SourceJump {
+  path: string;
+  line: number;
+  kind: string;
+  message: string;
+  detail: string | null;
+  handled?: boolean;
+}
+
+interface SourceJumpTarget {
+  /** ProseMirror position of the block to scroll to. */
+  nodePos: number;
+  /** Position to place the caret at. */
+  selection: number;
+}
+
+/** Strips Markdown markers so a source line can be matched against PM text. */
+function normalizeJumpText(text: string): string {
+  return text
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/[*_~`]/g, '')
+    .replace(/^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Maps a 1-based source line (as reported by publish review) onto the editor.
+ *
+ * The editor has no source-line map, so three passes are used:
+ *  1. match the line's text in a text block (the exact line is highlighted),
+ *  2. match a broken link/anchor by its target URL,
+ *  3. fall back to the top-level block whose serialized line range contains it.
+ */
+function findSourceJumpTarget(
+  editor: Editor,
+  tab: DocumentTab,
+  jump: SourceJump,
+): SourceJumpTarget | null {
+  const { state } = editor;
+  const sourceLines = (tab.savedContent || '').split('\n');
+  const rawLine = jump.line > 0 ? (sourceLines[jump.line - 1] ?? '') : '';
+  const needle = normalizeJumpText(rawLine);
+
+  if (needle.length >= 2) {
+    let occurrence = 0;
+    for (let index = 0; index < jump.line - 1; index += 1) {
+      if (normalizeJumpText(sourceLines[index] ?? '') === needle) occurrence += 1;
+    }
+
+    let seen = 0;
+    let found: SourceJumpTarget | null = null;
+    state.doc.descendants((node, pos) => {
+      if (found) return false;
+      if (!node.isTextblock) return;
+      if (!normalizeJumpText(node.textContent).includes(needle)) return;
+      if (seen === occurrence) {
+        // Place the caret on the matched text when the normalized needle also
+        // exists verbatim (plain lines, headings, code); otherwise block start.
+        const rawIndex = node.textContent.toLowerCase().indexOf(needle);
+        found = {
+          nodePos: pos,
+          selection: pos + 1 + Math.max(0, rawIndex),
+        };
+        return false;
+      }
+      seen += 1;
+    });
+    if (found) return found;
+  }
+
+  // A source line rendered as a link loses the URL in `textContent`, so match
+  // the href from the issue message instead.
+  const target = jump.message.split(/[：:]/).pop()?.trim() ?? '';
+  if (target) {
+    const normalizedTarget = normalizeJumpText(target);
+    let found: SourceJumpTarget | null = null;
+    state.doc.descendants((node, pos) => {
+      if (found) return false;
+      const link = node.marks.find((mark) => mark.type.name === 'link');
+      if (!link) return;
+      const href = String(link.attrs.href ?? '');
+      if (
+        href.includes(target) ||
+        (normalizedTarget && normalizeJumpText(href).includes(normalizedTarget))
+      ) {
+        found = { nodePos: pos, selection: pos };
+        return false;
+      }
+    });
+    if (found) return found;
+  }
+
+  // Last resort: count serialized lines per top-level block. Front matter is
+  // not part of the ProseMirror document but is included in file line numbers.
+  const frontMatterLines = tab.frontMatter ? tab.frontMatter.split('\n').length + 4 : 1;
+  let cursor = frontMatterLines;
+  let block: SourceJumpTarget | null = null;
+  state.doc.forEach((node, offset) => {
+    if (block) return;
+    let lineCount = 1;
+    try {
+      const text = serializeMarkdown(
+        { type: 'doc', content: [node.toJSON()] } as PMDoc,
+        { trailingNewline: false },
+      );
+      lineCount = text ? text.split('\n').length : 1;
+    } catch {
+      // An unknown node should never break navigation.
+    }
+    if (jump.line >= cursor && jump.line < cursor + lineCount) {
+      block = { nodePos: offset, selection: node.isTextblock ? offset + 1 : offset };
+    }
+    cursor += lineCount + 1;
+  });
+  return block;
 }
 
 export function MarkdownEditor({
@@ -260,6 +386,9 @@ export function MarkdownEditor({
           onEdit: (from, to, value) => reminderEditRef.current(from, to, value),
         }),
         MarkdownInputRules,
+        TabKeymap,
+        ClipboardMarkdown,
+    ClipboardImageCache.configure({ documentPath: tab.path }),
       ],
       content: tab.doc,
       editorProps: {
@@ -268,6 +397,11 @@ export function MarkdownEditor({
           spellcheck: editorSpellCheck ? 'true' : 'false',
         },
         handlePaste: (view, event) => {
+          // A code block accepts text only. Parsing rich/Markdown content here
+          // would dispatch nodes the schema rejects; let the default paste put
+          // the plain text in instead.
+          if (view.state.selection.$from.parent.type.name === 'codeBlock') return false;
+
           const items = event.clipboardData?.items;
           if (items) {
             const images: File[] = [];
@@ -278,29 +412,106 @@ export function MarkdownEditor({
               }
             }
             if (images.length > 0) {
-              event.preventDefault();
-              for (const file of images) insertImageRef.current?.(file);
-              return true;
+              const hasText = Boolean(
+                (event.clipboardData?.getData('text/html') ?? '').trim() ||
+                  (event.clipboardData?.getData('text/plain') ?? '').trim(),
+              );
+              if (hasText) {
+                // Word puts the document text and its pictures on the
+                // clipboard separately. Append the pictures after the text has
+                // been inserted; replacing everything with images would
+                // silently discard the document body.
+                window.setTimeout(() => {
+                  for (const file of images) insertImageRef.current?.(file);
+                }, 0);
+                // Fall through to the normal text/HTML handling below.
+              } else {
+                event.preventDefault();
+                for (const file of images) insertImageRef.current?.(file);
+                return true;
+              }
             }
           }
 
-          // Prefer Markdown / plain text through our parser so paste fidelity
-          // matches disk round-trips instead of TipTap's HTML path.
-          const raw =
-            event.clipboardData?.getData('text/markdown') ||
-            event.clipboardData?.getData('text/plain') ||
-            '';
+          // Prefer the exact slice this window copied: clipboard MIME types are
+          // unreliable in WebViews, and this keeps every mark/image intact.
+          const insertParsed = (parsed: PMNode[]) => {
+            if (parsed.length === 0) return false;
+            const { from, to } = view.state.selection;
+            try {
+              // A single paragraph is pasted inline; inserting it as a block
+              // would split the paragraph the caret is currently in.
+              if (parsed.length === 1 && parsed[0].type === 'paragraph') {
+                const inline = (parsed[0].content ?? []).map((node) =>
+                  view.state.schema.nodeFromJSON(node),
+                );
+                view.dispatch(view.state.tr.replaceWith(from, to, inline));
+                return true;
+              }
+              const pmNodes = parsed.map((node) => view.state.schema.nodeFromJSON(node));
+              view.dispatch(view.state.tr.replaceWith(from, to, pmNodes));
+              return true;
+            } catch {
+              // The caret may sit in a context that cannot hold this content
+              // (for example a table cell receiving a list). Let the browser's
+              // default paste try instead of swallowing the event.
+              return false;
+            }
+          };
+
+          const markdown = event.clipboardData?.getData('text/markdown') ?? '';
+          const plainText = event.clipboardData?.getData('text/plain') ?? '';
+          const internal = readInternalCopy(plainText, markdown);
+          if (internal && insertParsed(internal.doc.content)) {
+            event.preventDefault();
+            return true;
+          }
+
+          const insertMarkdown = (source: string) =>
+            insertParsed(parseMarkdown(source).doc.content);
+
+          if (markdown && insertMarkdown(markdown)) {
+            event.preventDefault();
+            return true;
+          }
+
+          // Rich HTML from another app (or the default browser copy) keeps
+          // marks and images. Word needs its Office pseudo-lists converted
+          // first; otherwise the body pastes but list structure is lost.
+          const html = event.clipboardData?.getData('text/html');
+          if (html && html.trim()) {
+            if (isWordHtml(html)) {
+              try {
+                const normalized = normalizeWordHtml(html);
+                const dom = new DOMParser().parseFromString(normalized, 'text/html');
+                const parsedDoc = PMDOMParser.fromSchema(view.state.schema).parse(dom.body);
+                const blocks = parsedDoc.content.toJSON() as PMNode[];
+                if (
+                  (parsedDoc.textContent.trim() || parsedDoc.content.childCount > 0) &&
+                  insertParsed(blocks)
+                ) {
+                  event.preventDefault();
+                  return true;
+                }
+              } catch {
+                // Any odd Office markup falls back to the default rich paste.
+              }
+            }
+            return false;
+          }
+
+          // Plain text still goes through our Markdown parser so pasted
+          // Markdown source keeps its structure.
+          const raw = event.clipboardData?.getData('text/plain') || '';
           if (!raw) return false;
           if (!/[#*_`>\-|\[\]!]/.test(raw) && !raw.includes('\n\n')) {
             return false;
           }
-          event.preventDefault();
-          const parsed = parseMarkdown(raw).doc.content;
-          if (parsed.length === 0) return false;
-          const { from, to } = view.state.selection;
-          const pmNodes = parsed.map((node) => view.state.schema.nodeFromJSON(node));
-          view.dispatch(view.state.tr.replaceWith(from, to, pmNodes));
-          return true;
+          if (insertMarkdown(raw)) {
+            event.preventDefault();
+            return true;
+          }
+          return false;
         },
         handleDrop: (view, event) => {
           const coords = view.posAtCoords({ left: event.clientX, top: event.clientY });
@@ -688,6 +899,7 @@ export function MarkdownEditor({
           ghost: true,
           ownerPath: tab.path,
           blockRange: null,
+          documentSignature: JSON.stringify(editor.getJSON()),
         });
         // The toolbar click blurs the editor; put focus back so Tab / Esc land here.
         editor.chain().setTextSelection({ from, to }).focus().run();
@@ -720,6 +932,7 @@ export function MarkdownEditor({
           ? { startIndex: payload.startIndex, endIndex: payload.endIndex }
           : null,
         ownerPath: tab.path,
+        documentSignature: JSON.stringify(editor.getJSON()),
       });
     },
     [editor, tab.title, tab.path, headings, pushToast],
@@ -730,6 +943,21 @@ export function MarkdownEditor({
       if (!editor) return;
       const suggestion = useAiStore.getState().suggestion;
       const scene = suggestion?.scene;
+
+      // Positions were captured when the request started. If the document has
+      // changed since then, replacing that range would overwrite unrelated
+      // text — refuse and let the user regenerate.
+      if (
+        suggestion?.documentSignature &&
+        JSON.stringify(editor.getJSON()) !== suggestion.documentSignature
+      ) {
+        pushToast({
+          kind: 'error',
+          message: '文档在生成期间已修改，为避免覆盖新内容，本次结果未应用',
+        });
+        useAiStore.getState().dismiss();
+        return;
+      }
 
       // Models often restate the last sentence before continuing. The prompt
       // asks them not to, but a deterministic trim is the only way to guarantee
@@ -1030,6 +1258,34 @@ export function MarkdownEditor({
     return () => window.removeEventListener('gp-jump-line', handler);
   }, [editor, tab.path]);
 
+  // Publish review clicked an issue: move the caret to the reported source
+  // line and flash the block so it is obvious where the problem is.
+  useEffect(() => {
+    if (!editor || editor.isDestroyed || tab.sourceMode) return;
+    const handler = (event: Event) => {
+      const jump = (event as CustomEvent<SourceJump>).detail;
+      if (!jump || jump.path !== tab.path || !activeRef.current || jump.handled) return;
+      const target = findSourceJumpTarget(editor, tab, jump);
+      if (!target) return;
+
+      editor.chain().focus().setTextSelection(target.selection).run();
+      const node = editor.view.nodeDOM(target.nodePos);
+      const dom = node instanceof HTMLElement ? node : (node?.parentElement ?? null);
+      if (dom) {
+        dom.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        dom.classList.remove('gp-jump-flash');
+        // Restart the animation when the same row is clicked twice.
+        void dom.offsetWidth;
+        dom.classList.add('gp-jump-flash');
+        window.setTimeout(() => dom.classList.remove('gp-jump-flash'), 1600);
+      }
+      // Tell the caller the jump succeeded so it stops retrying.
+      jump.handled = true;
+    };
+    window.addEventListener('gp-jump-source-line', handler);
+    return () => window.removeEventListener('gp-jump-source-line', handler);
+  }, [editor, tab.path, tab.savedContent, tab.frontMatter, tab.sourceMode]);
+
 
   // Find & replace
 
@@ -1291,6 +1547,7 @@ export function MarkdownEditor({
         </div>
       )}
       <FrontMatterPanel
+        path={tab.path}
         value={tab.frontMatter}
         onChange={(value) => updateFrontMatter(tab.path, value)}
       />

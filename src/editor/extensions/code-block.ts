@@ -13,6 +13,9 @@ const lowlight = createLowlight(common);
  */
 export const CodeBlock = Node.create({
   name: 'codeBlock',
+  // Run before the core keymap so Ctrl+A inside a fence selects the code
+  // instead of the whole document.
+  priority: 200,
   group: 'block',
   content: 'text*',
   marks: '',
@@ -77,15 +80,29 @@ export const CodeBlock = Node.create({
     return {
       'Mod-Alt-c': () => this.editor.commands.toggleCodeBlock(),
       'Shift-Ctrl-\\': () => this.editor.commands.toggleCodeBlock(),
+      // Ctrl+A inside a code block should select the code, not the whole
+      // document. Otherwise copying a snippet always drags in surrounding text.
+      'Mod-a': () => {
+        if (!this.editor.isActive(this.name)) return false;
+        const { $from } = this.editor.state.selection;
+        this.editor.commands.setTextSelection({
+          from: $from.start(),
+          to: $from.end(),
+        });
+        return true;
+      },
       // Tab must indent inside a code block instead of moving focus out of the
       // editor, which is what the browser would otherwise do.
       Tab: () => {
         if (!this.editor.isActive(this.name)) return false;
+        // Indenting a selection would replace its text; leave it untouched.
+        if (!this.editor.state.selection.empty) return true;
         this.editor.commands.insertContent('  ');
         return true;
       },
       'Shift-Tab': () => {
         if (!this.editor.isActive(this.name)) return false;
+        if (!this.editor.state.selection.empty) return true;
         const { $from } = this.editor.state.selection;
         // Only strip spaces directly before the caret, never a line break.
         const before = $from.parent.textBetween(
@@ -121,22 +138,60 @@ export const CodeBlock = Node.create({
             state.doc.descendants((node, pos) => {
               if (node.type.name !== 'codeBlock') return;
               const language = (node.attrs.language as string | null) ?? '';
+              const text = node.textContent;
               decorations.push(
                 Decoration.widget(
                   pos + 1,
                   () => {
-                    const span = document.createElement('span');
-                    span.className = 'gp-code-language';
-                    span.textContent = language || '纯文本';
-                    span.contentEditable = 'false';
-                    return span;
+                    const wrap = document.createElement('span');
+                    wrap.className = 'gp-code-language';
+                    wrap.contentEditable = 'false';
+
+                    const label = document.createElement('span');
+                    label.textContent = language || '纯文本';
+                    wrap.appendChild(label);
+
+                    if (text) {
+                      const copy = document.createElement('button');
+                      copy.type = 'button';
+                      copy.className = 'gp-code-copy';
+                      copy.textContent = '复制';
+                      copy.title = '复制整段代码';
+                      copy.addEventListener('mousedown', (event) => event.preventDefault());
+                      copy.addEventListener('click', (event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        if (!navigator.clipboard) {
+                          copy.textContent = '不可用';
+                          window.setTimeout(() => {
+                            copy.textContent = '复制';
+                          }, 1200);
+                          return;
+                        }
+                        void navigator.clipboard
+                          .writeText(text)
+                          .then(() => {
+                            copy.textContent = '已复制';
+                            window.setTimeout(() => {
+                              copy.textContent = '复制';
+                            }, 1200);
+                          })
+                          .catch(() => {
+                            copy.textContent = '复制失败';
+                            window.setTimeout(() => {
+                              copy.textContent = '复制';
+                            }, 1200);
+                          });
+                      });
+                      wrap.appendChild(copy);
+                    }
+                    return wrap;
                   },
                   { side: -1 },
                 ),
               );
 
               // Syntax highlight via lowlight when the language is registered.
-              const text = node.textContent;
               if (!text || !language || !lowlight.registered(language)) return;
               try {
                 const tree = lowlight.highlight(language, text);

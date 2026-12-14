@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import type { CommitRequest, GitStatus, PublishResult } from '../types';
 import { CommandError } from '../services/api';
 import * as api from '../services/api';
+import { useAppStore } from './app-store';
+import { loadIgnoredReviewKeys } from '../utils/review-ignore';
 
 export type PublishPhase =
   | 'idle'
@@ -74,7 +76,11 @@ export const useGitStore = create<GitStore>((set, get) => ({
   publish: async (request) => {
     set({ busy: true, busyLabel: '正在发布…', phase: 'publishing', lastError: null });
     try {
-      const result = await api.gitPublish(request);
+      // The review panel stores dismissed false positives per workspace; the
+      // backend re-runs its gate, so the same keys must travel with the request.
+      const root = useAppStore.getState().workspace?.root ?? null;
+      const ignoredReviewKeys = [...(await loadIgnoredReviewKeys(root))];
+      const result = await api.gitPublish({ ...request, ignoredReviewKeys });
       const status = await api.gitStatus().catch(() => get().status);
       set({
         busy: false,

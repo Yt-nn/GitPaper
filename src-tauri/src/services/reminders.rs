@@ -20,6 +20,11 @@ pub struct StoredReminderState {
     pub snoozed_until: Option<i64>,
     #[serde(default)]
     pub dismissed_at: Option<i64>,
+    /// True when this occurrence was archived automatically because it stayed
+    /// overdue after being notified. Drives the「已过期」label in the UI;
+    /// restoring an entry resets it.
+    #[serde(default)]
+    pub auto_dismissed: bool,
     /// Last time the reminder was seen in a document, used to prune stale ids.
     #[serde(default)]
     pub last_seen_at: i64,
@@ -29,6 +34,11 @@ pub struct StoredReminderState {
     #[serde(default)]
     pub last_due_at: Option<i64>,
 }
+
+/// How long an already-notified reminder stays in「已到期」before it is
+/// archived as expired. Without this, a stale reminder keeps showing up every
+/// time the reminder center opens.
+const AUTO_EXPIRE_SECONDS: i64 = 24 * 60 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,6 +121,7 @@ impl ReminderStore {
                     state.notified_at = None;
                     state.snoozed_until = None;
                     state.dismissed_at = None;
+                    state.auto_dismissed = false;
                 }
                 state.last_due_at = Some(reminder.due_at);
                 changed = true;
@@ -135,6 +146,7 @@ impl ReminderStore {
                 notified_at: state.notified_at,
                 snoozed_until: state.snoozed_until,
                 dismissed_at: state.dismissed_at,
+                auto_dismissed: state.auto_dismissed,
             });
         }
 
@@ -203,6 +215,40 @@ impl ReminderStore {
         pending
     }
 
+    /// Archives overdue reminders the user was already notified about a day ago.
+    ///
+    /// The document stays the source of truth: an entry only appears here after
+    /// it was actually shown to the user, so a reminder created while the app
+    /// was closed is never silently dropped. Returns whether anything changed
+    /// so callers can refresh the inbox.
+    pub fn expire_stale(&mut self, now: i64) -> bool {
+        let mut changed = false;
+        for item in &mut self.items {
+            let Some(at) = auto_expire_time(
+                item.notified_at,
+                item.snoozed_until,
+                item.dismissed_at,
+                item.auto_dismissed,
+                item.due_at,
+                now,
+            ) else {
+                continue;
+            };
+            item.dismissed_at = Some(at);
+            item.auto_dismissed = true;
+            item.status = "dismissed".to_string();
+            if let Some(state) = self.state.items.get_mut(&item.id) {
+                state.dismissed_at = Some(at);
+                state.auto_dismissed = true;
+            }
+            changed = true;
+        }
+        if changed {
+            let _ = self.save_state();
+        }
+        changed
+    }
+
     /// Persists that the given reminders were successfully shown to the user.
     pub fn mark_notified(&mut self, ids: &[String], now: i64) {
         if ids.is_empty() {
@@ -262,6 +308,7 @@ impl ReminderStore {
             .ok_or_else(|| AppError::new("REMINDER_NOT_FOUND", "提醒不存在或已被删除"))?;
         state.dismissed_at = Some(now);
         state.snoozed_until = None;
+        state.auto_dismissed = false;
         state.last_seen_at = now;
         self.save_state()?;
         self.refresh_statuses(now);
@@ -270,10 +317,11 @@ impl ReminderStore {
 
     /// Returns an ignored or snoozed reminder to the inbox.
     ///
-    /// `notified_at` is intentionally kept: un-ignoring an overdue reminder
-    /// should put it back in the due list without re-popping the desktop card
-    /// for something the user has already seen. Editing the reminder time in
-    /// the document keeps the same id but clears notify state so it can fire again.
+    /// `notified_at` is refreshed so the desktop card does not pop again for
+    /// something the user has already seen, while still giving the restored
+    /// occurrence a fresh day before it can be auto-archived as expired.
+    /// Editing the reminder time in the document keeps the same id but clears
+    /// notify state so it can fire again.
     pub fn restore(&mut self, id: &str) -> AppResult<Vec<ReminderView>> {
         let now = chrono::Utc::now().timestamp();
         let state = self
@@ -283,6 +331,8 @@ impl ReminderStore {
             .ok_or_else(|| AppError::new("REMINDER_NOT_FOUND", "提醒不存在或已被删除"))?;
         state.dismissed_at = None;
         state.snoozed_until = None;
+        state.auto_dismissed = false;
+        state.notified_at = Some(now);
         state.last_seen_at = now;
         self.save_state()?;
         self.refresh_statuses(now);
@@ -295,6 +345,7 @@ impl ReminderStore {
                 item.notified_at = state.notified_at;
                 item.snoozed_until = state.snoozed_until;
                 item.dismissed_at = state.dismissed_at;
+                item.auto_dismissed = state.auto_dismissed;
                 item.status = status_for(state, item.due_at, now);
             }
         }
@@ -327,6 +378,33 @@ fn status_for(state: &StoredReminderState, due_at: i64, now: i64) -> String {
     } else {
         "upcoming".to_string()
     }
+}
+
+/// Decides whether an overdue, already-notified reminder has gone stale and
+/// should be archived as expired. Returns the archive timestamp when it should.
+///
+/// Conditions that keep a reminder alive:
+///  - the user already restored it (`auto_dismissed`),
+///  - it was ignored manually,
+///  - a snooze is still scheduled,
+///  - it has not been shown to the user yet (so nothing is silently lost),
+///  - it is not actually overdue yet.
+fn auto_expire_time(
+    notified_at: Option<i64>,
+    snoozed_until: Option<i64>,
+    dismissed_at: Option<i64>,
+    auto_dismissed: bool,
+    due_at: i64,
+    now: i64,
+) -> Option<i64> {
+    if auto_dismissed || dismissed_at.is_some() || snoozed_until.is_some() || due_at > now {
+        return None;
+    }
+    let notified = notified_at?;
+    if now - notified < AUTO_EXPIRE_SECONDS {
+        return None;
+    }
+    Some(now)
 }
 
 /// Normalized text is part of the id, so whitespace edits do not reset the
@@ -512,6 +590,57 @@ mod tests {
         // The user already saw this occurrence; restoring only returns it to
         // the inbox.
         assert!(store.collect_due(now).is_empty());
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stale_notified_reminder_is_archived_after_a_day() {
+        let base = temp_base();
+        let mut store = ReminderStore::new(base.clone());
+        let now = chrono::Utc::now().timestamp();
+        store
+            .sync(Path::new("D:/repo"), &[reminder("交稿", now - 60)])
+            .unwrap();
+
+        // A reminder that was never shown must still fire instead of vanishing.
+        assert!(!store.expire_stale(now + 10 * 24 * 3600));
+        assert_eq!(store.collect_due(now).len(), 1);
+
+        // Right after the notification the entry stays actionable.
+        assert!(!store.expire_stale(now + 23 * 3600));
+        assert_eq!(store.list()[0].status, "due");
+
+        // Past the grace period the stale entry is archived instead of showing
+        // up in「已到期」on every open of the reminder center.
+        assert!(store.expire_stale(now + AUTO_EXPIRE_SECONDS + 60));
+        let item = store.list()[0].clone();
+        assert_eq!(item.status, "dismissed");
+        assert!(item.auto_dismissed);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn restored_reminder_is_not_immediately_archived_again() {
+        let base = temp_base();
+        let mut store = ReminderStore::new(base.clone());
+        let now = chrono::Utc::now().timestamp();
+        let list = store
+            .sync(Path::new("D:/repo"), &[reminder("交稿", now - 60)])
+            .unwrap();
+        let id = list[0].id.clone();
+        store.collect_due(now);
+        store.expire_stale(now + AUTO_EXPIRE_SECONDS + 60);
+        assert_eq!(store.list()[0].status, "dismissed");
+
+        let restored = store.restore(&id).unwrap();
+        assert_eq!(restored[0].status, "due");
+        assert!(!restored[0].auto_dismissed);
+
+        // A tick right after the restore must not swallow the user's decision.
+        assert!(!store.expire_stale(chrono::Utc::now().timestamp() + 60));
+        assert_eq!(store.list()[0].status, "due");
 
         let _ = std::fs::remove_dir_all(base);
     }

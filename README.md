@@ -6,13 +6,13 @@
 
 **Write like Feishu. Store like GitHub.**
 
-登录 GitHub 后，可以直接浏览、创建和克隆仓库，在本地以所见即所得的方式写 Markdown，再一键提交与推送。不需要记住 Git 命令，也不用来回切换源码和预览。
+连接 GitHub 后，可以直接浏览、创建和克隆仓库，在本地以所见即所得的方式写 Markdown，再一键提交与推送。不需要记住 Git 命令，也不用来回切换源码和预览。
 
-![GitPaper 登录界面](docs/screenshots/editor.png)
+![GitPaper 编辑器界面](docs/screenshots/editor.png)
 
 ## 功能
 
-- **仓库**：GitHub / Gitee 登录，浏览、创建、克隆仓库，打开本地文稿集
+- **仓库**：GitHub / Gitee 连接，浏览、创建、克隆仓库，打开本地文稿集
 - **写作**：所见即所得 Markdown，GFM、表格、任务列表、代码高亮、数学公式
 - **文稿**：多标签、自动保存、大纲、查找替换、图片拖拽粘贴
 - **发布**：审阅 → 提交 → 推送；章节级 Diff、断链/密钥/误删检查
@@ -39,12 +39,12 @@ npm run tauri dev
 | 命令 | 作用 |
 | --- | --- |
 | `npm run dev` | 只启动前端 |
-| `npm test` | 前端测试（176 个用例） |
+| `npm test` | 前端测试（182 个用例） |
 | `npm run build` | 类型检查 + 生产构建 |
 | `npm run tauri build` | 构建 NSIS 安装包 |
-| `cargo test --manifest-path src-tauri/Cargo.toml --lib` | Rust 单元测试（58 个用例） |
+| `cargo test --manifest-path src-tauri/Cargo.toml --lib` | Rust 单元测试（60 个用例） |
 
-## 登录与 AI
+## 连接与 AI
 
 - GitHub：复用 Git Credential Manager，无需创建 OAuth 应用。
 - Gitee：粘贴私人令牌，保存到 Windows 凭据管理器。

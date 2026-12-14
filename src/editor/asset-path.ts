@@ -13,6 +13,15 @@ function dirOf(path: string): string {
   return index === -1 ? '' : path.slice(0, index);
 }
 
+/** Decodes `%20`-style escapes without throwing on malformed input. */
+function decodePercent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 /**
  * Converts a repository-root-relative asset path into a path relative to the
  * document that will reference it.
@@ -63,7 +72,9 @@ export function toRepoRelative(documentPath: string, src: string): string {
   const docDir = dirOf(documentPath.replace(/\\/g, '/'));
   const stack = docDir ? docDir.split('/').filter(Boolean) : [];
 
-  for (const segment of src.replace(/\\/g, '/').split('/')) {
+  // The Markdown destination may be percent-encoded (`my%20photo.png`); the
+  // filesystem path is the decoded form.
+  for (const segment of decodePercent(src.replace(/\\/g, '/')).split('/')) {
     if (segment === '' || segment === '.') continue;
     if (segment === '..') {
       stack.pop();

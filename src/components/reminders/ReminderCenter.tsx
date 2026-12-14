@@ -155,7 +155,7 @@ export function ReminderCenter({ onClose, onOpenFile }: ReminderCenterProps) {
 
   return (
     <div
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/35"
+      className="fixed inset-x-0 bottom-0 top-12 z-[70] flex items-center justify-center bg-black/35"
       onClick={onClose}
     >
       <div
@@ -307,7 +307,9 @@ function reminderTimeLabel(item: ReminderView, now: number): string {
           )}）· 原定 ${item.dueText}`
         : item.dueText;
     case 'dismissed':
-      return `已忽略 · 原定 ${item.dueText}`;
+      return item.autoDismissed
+        ? `已过期 · 原定 ${item.dueText}`
+        : `已忽略 · 原定 ${item.dueText}`;
     default:
       return `${item.dueText} · ${formatRelativeTime(item.dueAt, now)}`;
   }

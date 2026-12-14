@@ -74,15 +74,16 @@ export function ReminderDialog({
   const relative = valid ? formatRelativeTime(due.getTime() / 1000) : null;
   const isPast = valid && due.getTime() < Date.now();
 
-  const applyPhrase = () => {
+  const applyPhrase = (): Date | null => {
     const parsed = parseNaturalReminder(phrase);
     if (!parsed) {
       setPhraseError('没看懂，试试「明天 9:00」「1小时后」「下周五」');
-      return;
+      return null;
     }
     setPhraseError(null);
     setValue(toInputValue(parsed));
     setPhrase(formatReminderValue(parsed));
+    return parsed;
   };
 
   const top = Math.min(anchor.top + 10, window.innerHeight - 280);
@@ -90,7 +91,7 @@ export function ReminderDialog({
 
   return (
     <>
-      <div className="fixed inset-0 z-[79]" onMouseDown={onCancel} />
+      <div className="fixed inset-x-0 bottom-0 top-12 z-[79]" onMouseDown={onCancel} />
       <div
         className="gp-dialog fixed z-[80] w-[340px] rounded-lg border p-3 shadow-xl"
         style={{
@@ -127,7 +128,14 @@ export function ReminderDialog({
           onKeyDown={(event) => {
             if (event.key === 'Enter') {
               event.preventDefault();
-              if (phrase.trim()) applyPhrase();
+              // Never close on an unparseable phrase: that silently saved the
+              // previous/default time even though the input said otherwise.
+              if (phrase.trim()) {
+                const parsed = applyPhrase();
+                if (!parsed) return;
+                onConfirm(formatReminderValue(parsed));
+                return;
+              }
               if (value) onConfirm(toReminderValue(value));
             }
           }}

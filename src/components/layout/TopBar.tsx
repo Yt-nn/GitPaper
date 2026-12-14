@@ -17,6 +17,7 @@ import {
   Focus,
   Wrench,
   Search,
+  Link2,
 } from 'lucide-react';
 import { useAppStore } from '../../stores/app-store';
 import { useGitStore } from '../../stores/git-store';
@@ -28,6 +29,8 @@ import logoUrl from '../../assets/logo.png';
 interface TopBarProps {
   onOpenSettings: () => void;
   onSwitchRepository: () => void;
+  /** Opens the on-demand connection dialog (workspace chrome only). */
+  onOpenConnect?: () => void;
   onOpenPublish?: () => void;
   onOpenHistory?: () => void;
   onOpenHealth?: () => void;
@@ -56,6 +59,7 @@ function syncLabel(opts: {
 export function TopBar({
   onOpenSettings,
   onSwitchRepository,
+  onOpenConnect,
   onOpenPublish,
   onOpenHistory,
   onOpenHealth,
@@ -244,6 +248,18 @@ export function TopBar({
             <CloudOff size={14} style={{ color: 'var(--gp-danger)' }} />
           )}
         </span>
+
+        {!auth.authenticated && onOpenConnect && (
+          <button
+            className="gp-topbar-secondary flex items-center gap-1 rounded-md border px-2 py-1 text-[11px]"
+            style={{ borderColor: 'var(--gp-border)', color: 'var(--gp-text-muted)' }}
+            onClick={onOpenConnect}
+            title="连接 GitHub 或 Gitee 后可浏览远端仓库并推送"
+          >
+            <Link2 size={12} />
+            连接账号
+          </button>
+        )}
 
         {workspace && (
           <button
@@ -450,7 +466,7 @@ export function TopBar({
                     }}
                   >
                     <LogOut size={13} />
-                    退出登录
+                    断开连接
                   </button>
                 </div>
               </>

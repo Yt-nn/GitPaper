@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::ipc::Channel;
@@ -43,6 +43,9 @@ pub struct AppState {
     pub watcher_stop: Mutex<Arc<AtomicBool>>,
     /// Shared Markdown index for publish review, document health and Q&A.
     pub repo_index: Mutex<RepoIndex>,
+    /// Monotonic token that invalidates in-flight index builds. A build may
+    /// only publish if it started before the latest workspace switch/rebuild.
+    pub index_generation: AtomicU64,
     /// Reminder queue derived from task items in the active workspace.
     pub reminders: Mutex<ReminderStore>,
     /// Last batch shown in the desktop reminder card.
@@ -79,7 +82,7 @@ impl AppState {
             AppError::new(
                 "AUTH_REQUIRED",
                 format!(
-                    "尚未登录 {}，请先登录后再执行此操作",
+                    "尚未连接 {}，请先连接账号后再执行此操作",
                     provider.display_name()
                 ),
             )
@@ -97,7 +100,7 @@ impl AppState {
             AppError::new(
                 "AUTH_REQUIRED",
                 format!(
-                    "尚未登录 {}，请先登录后再执行此操作",
+                    "尚未连接 {}，请先连接账号后再执行此操作",
                     provider.display_name()
                 ),
             )
@@ -107,7 +110,7 @@ impl AppState {
         let token = AccountService::token(provider, &stored.login)?.ok_or_else(|| {
             AppError::new(
                 "AUTH_REQUIRED",
-                format!("{} 的登录凭据已丢失，请重新登录", provider.display_name()),
+                format!("{} 的连接凭据已丢失，请重新连接账号", provider.display_name()),
             )
         })?;
         Ok((token, stored.to_account()))
@@ -177,7 +180,7 @@ impl AppState {
             return Err(AppError::new(
                 "AUTH_REQUIRED",
                 format!(
-                    "请先登录 {} 后再推送。也可以在未登录状态下继续编辑，本地提交不会丢失",
+                    "请先连接 {} 后再推送。不连接也可以继续编辑，本地提交不会丢失",
                     provider.display_name()
                 ),
             ));
@@ -356,10 +359,16 @@ pub fn fire_due_reminders(app: &AppHandle) {
     };
 
     let now = chrono::Utc::now().timestamp();
-    let due = {
+    let (due, expired) = {
         let mut store = state.reminders.lock().unwrap();
-        store.pending_due(now)
+        // Reminders the user already saw and left untouched for a day are
+        // archived so the inbox stops showing stale entries on every open.
+        let expired = store.expire_stale(now);
+        (store.pending_due(now), expired)
     };
+    if expired {
+        let _ = app.emit("reminders-changed", ());
+    }
     if due.is_empty() {
         return;
     }
@@ -382,7 +391,12 @@ pub fn fire_due_reminders(app: &AppHandle) {
         let mut store = state.reminders.lock().unwrap();
         store.mark_notified(&ids, now);
     }
-    let _ = app.emit("reminder-due", &due);
+    // The desktop card is the visible notification. Only fall back to the
+    // in-app toast when the card could not be shown, otherwise the user sees
+    // the same reminder twice.
+    if !card_shown {
+        let _ = app.emit("reminder-due", &due);
+    }
     let _ = app.emit("reminders-changed", ());
 }
 
@@ -516,6 +530,17 @@ fn clear_reminder_card_batch(app: &AppHandle) {
     }
 }
 
+/// Drops the visible batch and hides the desktop card.
+///
+/// Used when the active repository changes: a card pointing at the previous
+/// repository's file must not stay on screen (clicking it would fail).
+fn close_reminder_card(app: &AppHandle) {
+    clear_reminder_card_batch(app);
+    if let Some(card) = app.get_webview_window("reminder-card") {
+        let _ = card.hide();
+    }
+}
+
 fn create_reminder_card(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
     tauri::WebviewWindowBuilder::new(
         app,
@@ -584,6 +609,25 @@ pub fn settings_save(state: State<'_, AppState>, mut settings: AppSettings) -> A
     settings.ai_active_profile = stored.ai_active_profile;
     settings.ai_active_model = stored.ai_active_model;
     state.config.save_settings(&settings)
+}
+
+#[tauri::command]
+pub fn review_ignored_load(state: State<'_, AppState>, root: String) -> AppResult<Vec<String>> {
+    Ok(state.config.load_review_ignored(&root))
+}
+
+#[tauri::command]
+pub fn review_ignored_save(
+    state: State<'_, AppState>,
+    root: String,
+    keys: Vec<String>,
+) -> AppResult<()> {
+    state.config.save_review_ignored(&root, &keys)
+}
+
+/// Read by the window close handler before deciding hide-to-tray vs quit.
+pub fn close_to_tray_enabled(app: &tauri::AppHandle) -> bool {
+    app.state::<AppState>().config.load_settings().close_to_tray
 }
 
 #[tauri::command]
@@ -745,7 +789,7 @@ pub async fn github_login_gcm(app: AppHandle, state: State<'_, AppState>) -> App
     let mut credential =
         tauri::async_runtime::spawn_blocking(|| GcmService::github_credential(true))
             .await
-            .map_err(|e| AppError::new("GCM_FAILED", format!("GitHub 登录任务异常: {e}")))??;
+            .map_err(|e| AppError::new("GCM_FAILED", format!("GitHub 授权任务异常: {e}")))??;
 
     // A cached credential may be expired or revoked. Erase it and let GCM
     // authorize again instead of surfacing a dead end.
@@ -762,7 +806,7 @@ pub async fn github_login_gcm(app: AppHandle, state: State<'_, AppState>) -> App
                 tauri::async_runtime::spawn_blocking(|| GcmService::github_credential(true))
                     .await
                     .map_err(|e| {
-                        AppError::new("GCM_FAILED", format!("GitHub 登录任务异常: {e}"))
+                        AppError::new("GCM_FAILED", format!("GitHub 授权任务异常: {e}"))
                     })??;
             state
                 .provider
@@ -952,6 +996,7 @@ pub fn workspace_open(
     // confusing (and clicking one would open a file from another repository).
     state.reminders.lock().unwrap().clear_active();
     let _ = app.emit("reminders-changed", ());
+    close_reminder_card(&app);
     state.config.touch_recent_workspace(&root)?;
 
     let mut settings = state.config.load_settings();
@@ -966,18 +1011,34 @@ pub fn workspace_open(
 
     // Build the index in the background: opening a repository must not wait for
     // a full scan, and the publish panel can show "索引中" until it finishes.
-    {
-        let app_handle = app.clone();
-        let root_for_index = root.clone();
-        std::thread::spawn(move || {
-            let mut index = RepoIndex::new();
-            if index.build(&root_for_index).is_err() {
-                return;
-            }
-            // Switching repositories quickly can leave two builds in flight.
-            // Only publish the result if this workspace is still the active one,
-            // otherwise the slower build would overwrite the newer index.
+    start_background_index_build(&app, root.clone());
+
+    let _ = app.emit("workspace-changed", &info);
+    Ok(info)
+}
+
+/// Builds the Markdown index off the UI thread and publishes it only if the
+/// same repository is still active. Shared by `workspace_open` and
+/// `workspace_clone` so both entry points end up with reminders, health and
+/// repository Q&A working.
+fn start_background_index_build(app: &AppHandle, root: PathBuf) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    // Invalidate any build that is already running; only the newest build for
+    // the newest workspace may publish its result.
+    let generation = state.index_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    drop(state);
+
+    let app_handle = app.clone();
+    let root_for_index = root.clone();
+    std::thread::spawn(move || {
+        let mut index = RepoIndex::new();
+        if let Err(error) = index.build(&root_for_index) {
             if let Some(state) = app_handle.try_state::<AppState>() {
+                if state.index_generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
                 let still_active = state
                     .active_workspace
                     .lock()
@@ -985,25 +1046,44 @@ pub fn workspace_open(
                     .as_ref()
                     .map(|current| current == &root_for_index)
                     .unwrap_or(false);
-                if !still_active {
-                    return;
+                if still_active {
+                    let _ = app_handle.emit("repo-index-failed", error.to_string());
                 }
-                let reminders: Vec<crate::models::DocReminder> =
-                    index.docs().flat_map(|doc| doc.reminders.clone()).collect();
-                *state.repo_index.lock().unwrap() = index;
-                sync_reminders_all(&app_handle, &state, &root_for_index, &reminders);
             }
-            let _ = app_handle.emit("repo-index-ready", ());
-        });
-    }
-
-    let _ = app.emit("workspace-changed", &info);
-    Ok(info)
+            return;
+        }
+        // Switching repositories quickly can leave two builds in flight.
+        // Only publish the result if this workspace is still the active one
+        // and no newer build/rebuild has started, otherwise the slower build
+        // would overwrite the newer index.
+        if let Some(state) = app_handle.try_state::<AppState>() {
+            if state.index_generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let still_active = state
+                .active_workspace
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|current| current == &root_for_index)
+                .unwrap_or(false);
+            if !still_active {
+                return;
+            }
+            let reminders: Vec<crate::models::DocReminder> =
+                index.docs().flat_map(|doc| doc.reminders.clone()).collect();
+            *state.repo_index.lock().unwrap() = index;
+            sync_reminders_all(&app_handle, &state, &root_for_index, &reminders);
+        }
+        let _ = app_handle.emit("repo-index-ready", ());
+    });
 }
 
 #[tauri::command]
 pub fn workspace_close(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
     state.stop_watcher();
+    // Invalidate any in-flight index build before dropping the index.
+    state.index_generation.fetch_add(1, Ordering::SeqCst);
     *state.active_workspace.lock().unwrap() = None;
     // Drop the index with the workspace. Leaving it behind would let the next
     // repository's review and Q&A answer from the previous repository's files.
@@ -1012,6 +1092,7 @@ pub fn workspace_close(app: AppHandle, state: State<'_, AppState>) -> AppResult<
     // and dismissed reminders, but stop showing the closed repository's queue.
     state.reminders.lock().unwrap().clear_active();
     let _ = app.emit("reminders-changed", ());
+    close_reminder_card(&app);
     Ok(())
 }
 
@@ -1036,6 +1117,8 @@ pub async fn repo_index_build(
 ) -> AppResult<RepoIndexStatus> {
     let root = state.workspace_root()?;
     let root_for_sync = root.clone();
+    // A manual rebuild supersedes any background build that is still running.
+    let generation = state.index_generation.fetch_add(1, Ordering::SeqCst) + 1;
     let (index, status) = tauri::async_runtime::spawn_blocking(move || {
         let mut index = RepoIndex::new();
         let status = index.build(&root)?;
@@ -1046,6 +1129,29 @@ pub async fn repo_index_build(
 
     let reminders: Vec<crate::models::DocReminder> =
         index.docs().flat_map(|doc| doc.reminders.clone()).collect();
+    // A manual rebuild can finish after the user switched repositories or
+    // started another rebuild; never publish a stale index over the newer one.
+    {
+        if state.index_generation.load(Ordering::SeqCst) != generation {
+            return Err(AppError::new(
+                "INDEX_SUPERSEDED",
+                "已有更新的索引构建，本次结果已丢弃",
+            ));
+        }
+        let still_active = state
+            .active_workspace
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|current| current == &root_for_sync)
+            .unwrap_or(false);
+        if !still_active {
+            return Err(AppError::new(
+                "WORKSPACE_CHANGED",
+                "仓库已切换，索引结果已丢弃",
+            ));
+        }
+    }
     *state.repo_index.lock().unwrap() = index;
     sync_reminders_all(&app, &state, &root_for_sync, &reminders);
     Ok(status)
@@ -1061,6 +1167,14 @@ pub async fn repo_index_refresh(
     let root = state.workspace_root()?;
     let (status, reminders) = {
         let mut index = state.repo_index.lock().unwrap();
+        // Refreshing an unbuilt index would mark it as complete with only a
+        // handful of documents, which is worse than waiting for the build.
+        if !index.is_built() {
+            return Err(AppError::new(
+                "INDEX_NOT_READY",
+                "文档索引尚未构建完成，请稍后再试",
+            ));
+        }
         let status = index.refresh(&root, &paths)?;
         let reminders: Vec<crate::models::DocReminder> =
             index.docs().flat_map(|doc| doc.reminders.clone()).collect();
@@ -1113,14 +1227,16 @@ pub async fn docs_health(state: State<'_, AppState>) -> AppResult<HealthReport> 
     // Clone the snapshot and drop the guard before awaiting: a MutexGuard is
     // not Send, so holding it across the spawn_blocking await would make the
     // whole command future non-Send.
-    let (docs, links) = {
+    let (docs, links, index_ready) = {
         let index = state.repo_index.lock().unwrap();
         let docs: Vec<crate::models::DocIndex> = index.docs().cloned().collect();
-        (docs, index.link_snapshot())
+        (docs, index.link_snapshot(), index.is_built())
     };
 
     tauri::async_runtime::spawn_blocking(move || {
-        crate::services::health::build_from(&root, &docs, &links)
+        let mut report = crate::services::health::build_from(&root, &docs, &links)?;
+        report.index_ready = index_ready;
+        Ok::<_, AppError>(report)
     })
     .await
     .map_err(|e| AppError::new("HEALTH_FAILED", format!("文档体检失败: {e}")))?
@@ -1484,6 +1600,14 @@ pub fn workspace_delete_orphan_assets(
     let root = state.workspace_root()?;
     let links = {
         let index = state.repo_index.lock().unwrap();
+        // An unbuilt index would mark every asset as unreferenced and turn a
+        // one-click cleanup into repository-wide image deletion.
+        if !index.is_built() {
+            return Err(AppError::new(
+                "INDEX_NOT_READY",
+                "文档索引尚未构建完成，暂时无法判断哪些图片未被引用。请先重建索引后再清理",
+            ));
+        }
         index.link_snapshot()
     };
     let mut referenced = crate::services::links::referenced_assets(&links);
@@ -1508,6 +1632,12 @@ pub fn workspace_delete_asset_if_orphan(
     let root = state.workspace_root()?;
     let links = {
         let index = state.repo_index.lock().unwrap();
+        if !index.is_built() {
+            return Err(AppError::new(
+                "INDEX_NOT_READY",
+                "文档索引尚未构建完成，暂时无法安全判断图片是否仍被引用",
+            ));
+        }
         index.link_snapshot()
     };
     let normalized = path.replace('\\', "/");
@@ -1695,12 +1825,42 @@ pub async fn git_status(state: State<'_, AppState>) -> AppResult<GitStatus> {
         .map_err(|e| AppError::new("GIT_STATUS_FAILED", format!("读取 Git 状态失败: {e}")))?
 }
 
+/// Falls back to the connected account's identity for commits when the
+/// repository has no Git user configured. Explicit Git config always wins
+/// because `GitService::commit` prefers `repo.signature()`.
+fn account_commit_author(
+    state: &AppState,
+    root: &std::path::Path,
+) -> Option<(String, String)> {
+    let remote = GitService::remote_url(root).unwrap_or_default();
+    let provider = provider_from_git_url(&remote)?;
+    let account = AccountService::account(&state.config, provider)?;
+    let name = account
+        .name
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| account.login.clone());
+    let email = match provider {
+        ProviderId::GitHub => format!("{}@users.noreply.github.com", account.login),
+        ProviderId::Gitee => format!("{}@noreply.gitee.com", account.login),
+    };
+    Some((name, email))
+}
+
 #[tauri::command]
 pub async fn git_commit(
     state: State<'_, AppState>,
-    request: CommitRequest,
+    mut request: CommitRequest,
 ) -> AppResult<CommitResult> {
     let root = state.workspace_root()?;
+    if let Some((name, email)) = account_commit_author(&state, &root) {
+        if request.author_name.is_none() {
+            request.author_name = Some(name);
+        }
+        if request.author_email.is_none() {
+            request.author_email = Some(email);
+        }
+    }
     let lock = Arc::clone(&state.git_lock);
     let result = tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock.lock().unwrap();
@@ -1725,10 +1885,20 @@ pub async fn git_commit(
 pub async fn git_publish(
     app: AppHandle,
     state: State<'_, AppState>,
-    request: CommitRequest,
+    mut request: CommitRequest,
 ) -> AppResult<PublishResult> {
     let root = state.workspace_root()?;
+    if let Some((name, email)) = account_commit_author(&state, &root) {
+        if request.author_name.is_none() {
+            request.author_name = Some(name);
+        }
+        if request.author_email.is_none() {
+            request.author_email = Some(email);
+        }
+    }
     let creds = state.git_credentials_required(&root).await?;
+    let ignored_review_keys: std::collections::HashSet<String> =
+        request.ignored_review_keys.iter().cloned().collect();
     let _ = app.emit("git-operation", "publish-started");
 
     // Hard gate: blocking review issues cannot be bypassed by skipping the UI tab.
@@ -1744,6 +1914,12 @@ pub async fn git_publish(
         .issues
         .iter()
         .filter(|issue| issue.severity == "error")
+        // Issues the user explicitly dismissed in the review panel must not
+        // block the publish: some checks (secret prefixes in examples) are
+        // heuristics, and the user is the final judge.
+        .filter(|issue| {
+            !ignored_review_keys.contains(&crate::services::review::issue_key(issue))
+        })
         .collect();
     if !blocking.is_empty() {
         let preview = blocking
@@ -1914,16 +2090,46 @@ pub async fn git_push(app: AppHandle, state: State<'_, AppState>) -> AppResult<P
     result
 }
 
+/// Turns a raw auth failure into the same code the UI already uses to open the
+/// connect dialog. SSH remotes are excluded: connecting an account cannot fix
+/// an SSH key problem.
+fn auth_hint_for_remote(url: &str) -> Option<&'static str> {
+    if is_ssh_remote(url) {
+        return None;
+    }
+    provider_from_git_url(url).map(|provider| provider.display_name())
+}
+
+fn auth_required_for(error: AppError, provider: &str) -> AppError {
+    if error.code() == "GIT_AUTH_FAILED" {
+        return AppError::new(
+            "AUTH_REQUIRED",
+            format!(
+                "访问私有仓库需要先连接 {provider}，或当前连接已失效，请重新连接后再试"
+            ),
+        );
+    }
+    error
+}
+
 #[tauri::command]
 pub async fn git_fetch(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
     let root = state.workspace_root()?;
     let remote = GitService::remote_url(&root).unwrap_or_default();
     let creds = state.git_credentials(&remote).await;
     let _ = app.emit("git-operation", "fetch-started");
+    let git_lock = Arc::clone(&state.git_lock);
 
-    let result = tauri::async_runtime::spawn_blocking(move || GitService::fetch(&root, &creds))
-        .await
-        .map_err(|e| AppError::new("GIT_FETCH_FAILED", format!("获取远程状态异常: {e}")))?;
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = git_lock.lock().unwrap();
+        GitService::fetch(&root, &creds)
+    })
+    .await
+    .map_err(|e| AppError::new("GIT_FETCH_FAILED", format!("获取远程状态异常: {e}")))?;
+    let result = match auth_hint_for_remote(&remote) {
+        Some(name) => result.map_err(|error| auth_required_for(error, name)),
+        None => result,
+    };
 
     match &result {
         Ok(()) => state.record_operation("fetch", true, "已获取远程状态", None),
@@ -1948,6 +2154,10 @@ pub async fn git_pull(app: AppHandle, state: State<'_, AppState>) -> AppResult<P
     })
     .await
     .map_err(|e| AppError::new("GIT_PULL_FAILED", format!("拉取任务异常: {e}")))?;
+    let result = match auth_hint_for_remote(&remote) {
+        Some(name) => result.map_err(|error| auth_required_for(error, name)),
+        None => result,
+    };
 
     match &result {
         Ok(r) => state.record_operation("pull", true, r.message.clone(), None),
@@ -1969,9 +2179,13 @@ pub async fn git_get_branches(state: State<'_, AppState>) -> AppResult<Vec<Branc
 #[tauri::command]
 pub async fn git_checkout_branch(state: State<'_, AppState>, name: String) -> AppResult<()> {
     let root = state.workspace_root()?;
-    tauri::async_runtime::spawn_blocking(move || GitService::checkout_branch(&root, &name))
-        .await
-        .map_err(|e| AppError::new("GIT_CHECKOUT_FAILED", format!("切换分支任务异常: {e}")))?
+    let git_lock = Arc::clone(&state.git_lock);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = git_lock.lock().unwrap();
+        GitService::checkout_branch(&root, &name)
+    })
+    .await
+    .map_err(|e| AppError::new("GIT_CHECKOUT_FAILED", format!("切换分支任务异常: {e}")))?
 }
 
 #[tauri::command]
@@ -1981,7 +2195,9 @@ pub async fn git_create_branch(
     checkout: bool,
 ) -> AppResult<()> {
     let root = state.workspace_root()?;
+    let git_lock = Arc::clone(&state.git_lock);
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = git_lock.lock().unwrap();
         GitService::create_branch(&root, &name, checkout)
     })
     .await
@@ -2081,7 +2297,21 @@ pub async fn workspace_clone(
     request: CloneRequest,
 ) -> AppResult<WorkspaceInfo> {
     let url = crate::services::git::normalize_clone_url(&request.url);
-    let target = PathBuf::from(&request.target_dir).join(&request.name);
+    let name = request.name.trim();
+    // `PathBuf::join` replaces the base for absolute paths and lets `..`
+    // escape the chosen directory; both must be rejected at the IPC boundary.
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', ':', '\0'])
+    {
+        return Err(AppError::new("INVALID_REPO_NAME", "仓库目录名不合法"));
+    }
+    if PathBuf::from(name).is_absolute() {
+        return Err(AppError::new("INVALID_REPO_NAME", "仓库目录名不合法"));
+    }
+    let target = PathBuf::from(&request.target_dir).join(name);
+    let target_preexisted = target.exists();
 
     if target.exists() {
         let non_empty = std::fs::read_dir(&target)
@@ -2131,6 +2361,11 @@ pub async fn workspace_clone(
                 GitService::init_repo(&target)?;
                 GitService::set_remote(&target, &url)?;
             } else {
+                // A cancelled or failed clone leaves a partial repository that
+                // would make every retry fail with "target not empty".
+                if !target_preexisted {
+                    let _ = std::fs::remove_dir_all(&target);
+                }
                 return Err(err);
             }
         }
@@ -2138,6 +2373,13 @@ pub async fn workspace_clone(
 
     let info = WorkspaceService::info(&target)?;
     *state.active_workspace.lock().unwrap() = Some(target.clone());
+    // Cloning opens a new workspace just like `workspace_open`; reset the
+    // previous repository's derived state or health/Q&A/reminders would keep
+    // answering from the old repository (or from an empty index).
+    state.reminders.lock().unwrap().clear_active();
+    let _ = app.emit("reminders-changed", ());
+    *state.repo_index.lock().unwrap() = RepoIndex::new();
+    close_reminder_card(&app);
     state.config.touch_recent_workspace(&target)?;
 
     let mut settings = state.config.load_settings();
@@ -2145,6 +2387,7 @@ pub async fn workspace_clone(
     let _ = state.config.save_settings(&settings);
 
     state.start_watcher(app.clone(), &target);
+    start_background_index_build(&app, target.clone());
 
     let _ = app.emit("workspace-changed", &info);
     Ok(info)

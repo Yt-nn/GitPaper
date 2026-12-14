@@ -11,6 +11,8 @@ use crate::models::{AppSettings, ProviderId, RecentWorkspace, StoredAccount};
 /// GitPaper/
 ///   config/settings.json
 ///   config/recent-workspaces.json
+///   config/accounts.json
+///   config/review-ignored.json
 ///   cache/
 ///   logs/
 /// ```
@@ -70,6 +72,31 @@ impl ConfigService {
 
     pub fn save_settings(&self, settings: &AppSettings) -> AppResult<()> {
         write_json(&self.settings_path(), settings)
+    }
+
+    fn review_ignored_path(&self) -> PathBuf {
+        self.base.join("config").join("review-ignored.json")
+    }
+
+    /// Publish-review checks the user dismissed, keyed by workspace root. This
+    /// lives outside `settings.json` so settings writes cannot drop them.
+    pub fn load_review_ignored(&self, root: &str) -> Vec<String> {
+        use std::collections::HashMap;
+        read_json::<HashMap<String, Vec<String>>>(&self.review_ignored_path())
+            .and_then(|map| map.get(root).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn save_review_ignored(&self, root: &str, keys: &[String]) -> AppResult<()> {
+        use std::collections::HashMap;
+        let mut map = read_json::<HashMap<String, Vec<String>>>(&self.review_ignored_path())
+            .unwrap_or_default();
+        if keys.is_empty() {
+            map.remove(root);
+        } else {
+            map.insert(root.to_string(), keys.to_vec());
+        }
+        write_json(&self.review_ignored_path(), &map)
     }
 
     pub fn recent_workspaces(&self) -> Vec<RecentWorkspace> {
@@ -160,7 +187,7 @@ impl ConfigService {
         let mut file = self.accounts_file();
         if let Some(provider) = provider {
             if !file.items.iter().any(|item| item.provider == provider) {
-                return Err(AppError::new("AUTH_REQUIRED", "该平台尚未登录"));
+                return Err(AppError::new("AUTH_REQUIRED", "该平台尚未连接账号"));
             }
         }
         file.active = provider;

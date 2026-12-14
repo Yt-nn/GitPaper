@@ -79,16 +79,53 @@ impl GitService {
 
         for entry in statuses.iter() {
             let s = entry.status();
-            let path = entry.path().unwrap_or_default().to_string();
-            let old_path = entry
-                .head_to_index()
-                .and_then(|d| d.old_file().path().map(|p| p.to_string_lossy().to_string()));
+            // libgit2 reports the OLD path in `entry.path()` for a rename. The
+            // new path lives in the delta, and the UI must key the tab/actions
+            // on the new file while still knowing the old one.
+            let renamed = s.contains(Status::INDEX_RENAMED) || s.contains(Status::WT_RENAMED);
+            let entry_path = entry.path().unwrap_or_default().to_string();
+            let path = if renamed {
+                entry
+                    .index_to_workdir()
+                    .and_then(|d| d.new_file().path().map(|p| p.to_string_lossy().to_string()))
+                    .or_else(|| {
+                        entry
+                            .head_to_index()
+                            .and_then(|d| d.new_file().path().map(|p| p.to_string_lossy().to_string()))
+                    })
+                    .unwrap_or(entry_path)
+            } else {
+                entry_path
+            };
+            // A rename can be staged (head -> index) or still only in the
+            // worktree (index -> workdir). A file can even move twice (A→B
+            // staged, then B→C in the worktree), so keep every old path.
+            let mut old_paths: Vec<String> = Vec::new();
+            if renamed {
+                if let Some(path) = entry
+                    .head_to_index()
+                    .and_then(|d| d.old_file().path().map(|p| p.to_string_lossy().to_string()))
+                {
+                    old_paths.push(path);
+                }
+                if let Some(path) = entry
+                    .index_to_workdir()
+                    .and_then(|d| d.old_file().path().map(|p| p.to_string_lossy().to_string()))
+                {
+                    if !old_paths.contains(&path) {
+                        old_paths.push(path);
+                    }
+                }
+            }
+            old_paths.retain(|old| old != &path);
+            let old_path = old_paths.first().cloned();
 
             if s.is_conflicted() {
                 has_conflicts = true;
                 files.push(GitFileStatus {
                     path,
                     old_path,
+                    old_paths,
                     status: GitFileStatusKind::Conflicted,
                     staged: false,
                     unstaged: true,
@@ -129,6 +166,7 @@ impl GitService {
             files.push(GitFileStatus {
                 path,
                 old_path,
+                old_paths,
                 status: if staged && s.contains(Status::INDEX_NEW) {
                     GitFileStatusKind::Added
                 } else {
@@ -249,6 +287,22 @@ impl GitService {
                 if keep_staged.iter().any(|e| e.path == path.as_bytes()) {
                     continue;
                 }
+                // Committing a rename must also drop the old path from the
+                // index; otherwise Git records "new file" while keeping the old
+                // one, turning a rename into a silent copy.
+                if let Some(file) = status.files.iter().find(|f| &f.path == path) {
+                    let mut old_paths = file.old_paths.clone();
+                    if let Some(primary) = &file.old_path {
+                        if !old_paths.contains(primary) {
+                            old_paths.push(primary.clone());
+                        }
+                    }
+                    for old_path in old_paths {
+                        if old_path != *path {
+                            let _ = index.remove_path(Path::new(&old_path));
+                        }
+                    }
+                }
                 let abs = crate::services::workspace::WorkspaceService::resolve(root, path)?;
                 if abs.exists() {
                     index.add_path(Path::new(path)).map_err(|e| {
@@ -264,7 +318,16 @@ impl GitService {
         };
         let tree = repo.find_tree(tree_id)?;
 
-        let sig = signature(&repo)?;
+        let sig = signature(
+            &repo,
+            match (
+                request.author_name.as_deref(),
+                request.author_email.as_deref(),
+            ) {
+                (Some(name), Some(email)) => Some((name, email)),
+                _ => None,
+            },
+        )?;
         let parent = match repo.head() {
             Ok(head) => {
                 let commit = head.peel_to_commit()?;
@@ -477,20 +540,62 @@ impl GitService {
             return Ok(());
         }
         let repo = Self::open(root)?;
+        let status = Self::status(root)?;
+        let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
+        let in_head = |path: &str| {
+            head_tree
+                .as_ref()
+                .and_then(|tree| tree.get_path(Path::new(path)).ok())
+                .is_some()
+        };
+
+        let mut tracked_set = std::collections::HashSet::new();
         let mut tracked = Vec::new();
         let mut untracked = Vec::new();
+        let mut remove_from_index = Vec::new();
 
         for path in paths {
             let abs = crate::services::workspace::WorkspaceService::resolve(root, path)?;
-            // Path present in HEAD → restore; otherwise treat as untracked.
-            let in_head = repo
-                .head()
-                .ok()
-                .and_then(|h| h.peel_to_tree().ok())
-                .and_then(|tree| tree.get_path(Path::new(path)).ok())
-                .is_some();
-            if in_head {
-                tracked.push(path.clone());
+            let entry = status.files.iter().find(|file| &file.path == path);
+            let mut old_paths = entry.map(|file| file.old_paths.clone()).unwrap_or_default();
+            if let Some(primary) = entry.and_then(|file| file.old_path.as_ref()) {
+                if !old_paths.contains(primary) {
+                    old_paths.push(primary.clone());
+                }
+            }
+            old_paths.retain(|old| old != path);
+
+            if !old_paths.is_empty() {
+                // Worktree/staged rename: restore every HEAD-side old path and
+                // remove every intermediate path, so a two-step rename
+                // (A→B staged, B→C in worktree) still ends at A on disk.
+                for old_path in &old_paths {
+                    let old_abs =
+                        crate::services::workspace::WorkspaceService::resolve(root, old_path)?;
+                    if in_head(old_path) {
+                        if tracked_set.insert(old_path.clone()) {
+                            tracked.push(old_path.clone());
+                        }
+                    } else {
+                        if old_abs.exists() {
+                            untracked.push(old_abs);
+                        }
+                        remove_from_index.push(old_path.clone());
+                    }
+                }
+                if !in_head(path) {
+                    if abs.exists() {
+                        untracked.push(abs);
+                    }
+                    remove_from_index.push(path.clone());
+                }
+                continue;
+            }
+
+            if in_head(path) {
+                if tracked_set.insert(path.clone()) {
+                    tracked.push(path.clone());
+                }
             } else if abs.exists() {
                 untracked.push(abs);
             } else {
@@ -511,15 +616,21 @@ impl GitService {
             }
             repo.checkout_tree(head.as_object(), Some(&mut builder))
                 .map_err(|e| AppError::new("GIT_DISCARD_FAILED", format!("还原文件失败: {e}")))?;
+        }
 
-            // Drop any staged entry that no longer matches the restored blob.
+        if !tracked.is_empty() || !remove_from_index.is_empty() {
             let mut index = repo.index()?;
             for path in &tracked {
                 let _ = index.add_path(Path::new(path));
             }
+            for path in &remove_from_index {
+                let _ = index.remove_path(Path::new(path));
+            }
             index.write()?;
         }
 
+        untracked.sort();
+        untracked.dedup();
         for abs in untracked {
             if abs.is_dir() {
                 std::fs::remove_dir_all(&abs).map_err(|e| {
@@ -556,7 +667,7 @@ impl GitService {
         }
         let tree_id = index.write_tree()?;
         let tree = repo.find_tree(tree_id)?;
-        let sig = signature(&repo)?;
+        let sig = signature(&repo, None)?;
         let head = repo.head()?.peel_to_commit()?;
         let merge_head_path = root.join(".git").join("MERGE_HEAD");
         let merge_oid = std::fs::read_to_string(&merge_head_path)
@@ -669,12 +780,18 @@ impl GitService {
     }
 
     pub fn pull(root: &Path, creds: &GitCredentials) -> AppResult<PullResult> {
-        // Refuse to pull over uncommitted work: never silently overwrite.
+        // Refuse to pull over uncommitted tracked work: never silently
+        // overwrite. Untracked files are allowed — libgit2's safe checkout
+        // still refuses when an incoming file would overwrite one.
         let status = Self::status(root)?;
-        if !status.files.is_empty() {
+        if status
+            .files
+            .iter()
+            .any(|file| file.status != GitFileStatusKind::Untracked)
+        {
             return Err(AppError::new(
                 "DIRTY_WORKTREE",
-                "存在未提交的修改，请先提交或撤销后再拉取",
+                "存在未提交的已跟踪文件修改，请先提交或撤销后再拉取",
             ));
         }
         if status.has_conflicts {
@@ -715,9 +832,15 @@ impl GitService {
         if analysis.is_fast_forward() {
             let refname = format!("refs/heads/{branch}");
             let mut reference = repo.find_reference(&refname)?;
+            // Check out first and move the branch only after a successful
+            // checkout: if an untracked file blocks the update, HEAD must stay
+            // where it was instead of pointing at a tree that is not on disk.
+            let target = repo.find_object(fetch_commit.id(), None)?;
+            let mut checkout = CheckoutBuilder::default();
+            repo.checkout_tree(&target, Some(&mut checkout))
+                .map_err(|e| map_worktree_error(e, "拉取"))?;
             reference.set_target(fetch_commit.id(), "Fast-Forward")?;
             repo.set_head(&refname)?;
-            repo.checkout_head(Some(CheckoutBuilder::default().force()))?;
             return Ok(PullResult {
                 updated: true,
                 fast_forward: true,
@@ -727,7 +850,8 @@ impl GitService {
         }
 
         // Normal merge.
-        repo.merge(&[&fetch_commit], None, None)?;
+        repo.merge(&[&fetch_commit], None, None)
+            .map_err(|e| map_worktree_error(e, "拉取"))?;
         let mut index = repo.index()?;
         if index.has_conflicts() {
             let conflicts = collect_conflicts(&mut index);
@@ -741,7 +865,7 @@ impl GitService {
 
         let tree_id = index.write_tree()?;
         let tree = repo.find_tree(tree_id)?;
-        let sig = signature(&repo)?;
+        let sig = signature(&repo, None)?;
         let head_commit = repo.head()?.peel_to_commit()?;
         let fetch_commit_obj = repo.find_commit(fetch_commit.id())?;
         repo.commit(
@@ -801,15 +925,20 @@ impl GitService {
     pub fn checkout_branch(root: &Path, name: &str) -> AppResult<()> {
         let repo = Self::open(root)?;
         let status = Self::status(root)?;
-        if !status.files.is_empty() {
+        if status
+            .files
+            .iter()
+            .any(|file| file.status != GitFileStatusKind::Untracked)
+        {
             return Err(AppError::new(
                 "DIRTY_WORKTREE",
-                "存在未提交的修改，请先提交后再切换分支",
+                "存在未提交的已跟踪文件修改，请先提交后再切换分支",
             ));
         }
 
         let (object, reference) = repo.revparse_ext(name)?;
-        repo.checkout_tree(&object, None)?;
+        repo.checkout_tree(&object, None)
+            .map_err(|e| map_worktree_error(e, "切换分支"))?;
         match reference {
             Some(r) => {
                 let refname = r
@@ -831,10 +960,14 @@ impl GitService {
 
         if checkout {
             let status = Self::status(root)?;
-            if !status.files.is_empty() {
+            if status
+                .files
+                .iter()
+                .any(|file| file.status != GitFileStatusKind::Untracked)
+            {
                 return Err(AppError::new(
                     "DIRTY_WORKTREE",
-                    "存在未提交的修改，请先提交后再切换分支",
+                    "存在未提交的已跟踪文件修改，请先提交后再切换分支",
                 ));
             }
         }
@@ -1298,11 +1431,15 @@ fn validate_branch_name(name: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn signature(repo: &Repository) -> AppResult<git2::Signature<'static>> {
+fn signature(
+    repo: &Repository,
+    fallback: Option<(&str, &str)>,
+) -> AppResult<git2::Signature<'static>> {
     if let Ok(sig) = repo.signature() {
         return Ok(sig.to_owned());
     }
-    git2::Signature::now("GitPaper User", "gitpaper@localhost").map_err(|e| {
+    let (name, email) = fallback.unwrap_or(("GitPaper User", "gitpaper@localhost"));
+    git2::Signature::now(name, email).map_err(|e| {
         AppError::new(
             "GIT_SIGNATURE_FAILED",
             format!("无法创建提交签名，请检查 Git 用户名配置: {e}"),
@@ -1460,13 +1597,38 @@ fn map_clone_error(e: &git2::Error) -> AppError {
     if e.code() == git2::ErrorCode::Auth {
         return AppError::new(
             "GIT_AUTH_FAILED",
-            "克隆失败：认证失败，请确认已登录且拥有该仓库访问权限",
+            "克隆失败：认证失败，请确认已连接账号且拥有该仓库访问权限",
         );
     }
     if msg.contains("not found") || msg.contains("404") {
         return AppError::new("REPO_NOT_FOUND", "仓库不存在或无权访问");
     }
     AppError::new("CLONE_FAILED", format!("克隆失败: {msg}"))
+}
+
+/// Turns libgit2 checkout/merge failures into an actionable message.
+///
+/// Untracked files are intentionally allowed before a pull/branch switch; if
+/// the incoming tree would overwrite one, libgit2 aborts with a cryptic
+/// message. Surface a clear, non-destructive explanation instead.
+fn map_worktree_error(error: git2::Error, action: &str) -> AppError {
+    let message = error.message().to_string();
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("untracked")
+        || lower.contains("would be overwritten")
+        || lower.contains("conflict prevents checkout")
+    {
+        return AppError::new(
+            "WORKTREE_CONFLICT",
+            format!(
+                "{action}会覆盖本地未跟踪文件，已中止。请先移动、删除或提交这些文件后再试"
+            ),
+        );
+    }
+    if error.code() == git2::ErrorCode::Auth {
+        return AppError::new("GIT_AUTH_FAILED", format!("{action}失败：Git 认证失败"));
+    }
+    AppError::new("GIT_WORKTREE_FAILED", format!("{action}失败：{message}"))
 }
 
 /// Normalises a GitHub HTTPS URL so it can be used with token auth.
@@ -1488,4 +1650,190 @@ pub fn repo_root_of(path: &Path) -> Option<PathBuf> {
     Repository::discover(path)
         .ok()
         .and_then(|r| r.workdir().map(|p| p.to_path_buf()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::CommitRequest;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn init_repo_with_file() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gitpaper-git-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let repo = Repository::init(&dir).unwrap();
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("user.name", "GitPaper Test").unwrap();
+            config
+                .set_str("user.email", "gitpaper-test@example.com")
+                .unwrap();
+        }
+        fs::write(dir.join("old.md"), "# Title\n\nbody\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("old.md")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let signature = repo.signature().unwrap();
+        repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])
+            .unwrap();
+        dir
+    }
+
+    fn rename_old_to_new(dir: &Path) {
+        fs::rename(dir.join("old.md"), dir.join("new.md")).unwrap();
+    }
+
+    fn commit_request(paths: Vec<String>) -> CommitRequest {
+        CommitRequest {
+            message: "rename".into(),
+            paths,
+            stage_all: false,
+            ignored_review_keys: Vec::new(),
+            author_name: None,
+            author_email: None,
+        }
+    }
+
+    #[test]
+    fn status_exposes_the_old_path_of_a_worktree_rename() {
+        let dir = init_repo_with_file();
+        rename_old_to_new(&dir);
+
+        let status = GitService::status(&dir).unwrap();
+        let entry = status
+            .files
+            .iter()
+            .find(|file| file.path == "new.md")
+            .expect("renamed file should be listed");
+        assert_eq!(entry.status, GitFileStatusKind::Renamed);
+        assert_eq!(entry.old_path.as_deref(), Some("old.md"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn committing_a_rename_removes_the_old_path() {
+        let dir = init_repo_with_file();
+        rename_old_to_new(&dir);
+
+        GitService::commit(&dir, &commit_request(vec!["new.md".into()])).unwrap();
+
+        let status = GitService::status(&dir).unwrap();
+        assert!(
+            status.files.is_empty(),
+            "rename commit left changes behind: {:?}",
+            status.files
+        );
+        let repo = Repository::open(&dir).unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        assert!(tree.get_path(Path::new("new.md")).is_ok());
+        assert!(
+            tree.get_path(Path::new("old.md")).is_err(),
+            "old path must not survive a rename commit"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn discarding_a_rename_restores_the_old_file() {
+        let dir = init_repo_with_file();
+        rename_old_to_new(&dir);
+
+        GitService::discard_paths(&dir, &["new.md".into()]).unwrap();
+
+        assert!(dir.join("old.md").is_file());
+        assert!(!dir.join("new.md").exists());
+        assert!(GitService::status(&dir).unwrap().files.is_empty());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Simulates a rename staged as old→mid, followed by a worktree rename
+    /// mid→new before committing.
+    fn init_two_step_rename() -> PathBuf {
+        let dir = init_repo_with_file();
+        fs::rename(dir.join("old.md"), dir.join("mid.md")).unwrap();
+        {
+            let repo = Repository::open(&dir).unwrap();
+            let mut index = repo.index().unwrap();
+            index.remove_path(Path::new("old.md")).unwrap();
+            index.add_path(Path::new("mid.md")).unwrap();
+            index.write().unwrap();
+        }
+        fs::rename(dir.join("mid.md"), dir.join("new.md")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn two_step_rename_exposes_all_old_paths() {
+        let dir = init_two_step_rename();
+        let status = GitService::status(&dir).unwrap();
+        let entry = status
+            .files
+            .iter()
+            .find(|file| file.path == "new.md")
+            .expect("renamed file should be listed");
+        assert_eq!(entry.status, GitFileStatusKind::Renamed);
+        assert_eq!(entry.old_path.as_deref(), Some("old.md"));
+        assert!(entry.old_paths.contains(&"old.md".to_string()));
+        assert!(entry.old_paths.contains(&"mid.md".to_string()));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn discarding_a_two_step_rename_restores_head_and_removes_intermediates() {
+        let dir = init_two_step_rename();
+
+        GitService::discard_paths(&dir, &["new.md".into()]).unwrap();
+
+        assert!(dir.join("old.md").is_file());
+        assert!(!dir.join("mid.md").exists());
+        assert!(!dir.join("new.md").exists());
+        assert!(GitService::status(&dir).unwrap().files.is_empty());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn committing_a_two_step_rename_removes_both_old_paths() {
+        let dir = init_two_step_rename();
+
+        GitService::commit(&dir, &commit_request(vec!["new.md".into()])).unwrap();
+
+        let repo = Repository::open(&dir).unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        assert!(tree.get_path(Path::new("new.md")).is_ok());
+        assert!(tree.get_path(Path::new("old.md")).is_err());
+        assert!(tree.get_path(Path::new("mid.md")).is_err());
+        assert!(GitService::status(&dir).unwrap().files.is_empty());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn untracked_conflicts_map_to_a_friendly_error() {
+        let error = git2::Error::from_str(
+            "untracked working tree file 'a.md' would be overwritten by merge",
+        );
+        let mapped = map_worktree_error(error, "拉取");
+        assert_eq!(mapped.code(), "WORKTREE_CONFLICT");
+        assert!(mapped.to_string().contains("未跟踪文件"));
+
+        let other = map_worktree_error(git2::Error::from_str("disk full"), "拉取");
+        assert_eq!(other.code(), "GIT_WORKTREE_FAILED");
+    }
 }

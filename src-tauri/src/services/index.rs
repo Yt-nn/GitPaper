@@ -483,6 +483,10 @@ pub fn parse_document(path: String, content: String, modified_at: i64, size: u64
         }
     }
 
+    // Reference definitions can appear after the links that use them, so they
+    // are collected in a dedicated pass before link extraction.
+    let definitions = collect_definitions(&lines, front_matter_end);
+
     for (index, raw) in lines.iter().enumerate() {
         let line_no = index + 1;
         if index < front_matter_end {
@@ -523,7 +527,13 @@ pub fn parse_document(path: String, content: String, modified_at: i64, size: u64
             continue;
         }
 
-        collect_links(raw, line_no, &mut links);
+        // A definition line is metadata, not a shortcut link to itself.
+        if parse_definition_line(raw).is_some() {
+            continue;
+        }
+
+        collect_links(raw, line_no, &definitions, &mut links);
+        collect_html_images(raw, line_no, &mut links);
 
         // Reminders live inside task list items. Parsing them here means the
         // watcher keeps the reminder queue in sync with no extra file scan.
@@ -653,17 +663,110 @@ fn parse_heading(line: &str) -> Option<(u8, String)> {
     Some((level as u8, title.to_string()))
 }
 
-/// Extracts inline links and images from one line.
+/// Collects `[label]: target` reference definitions, keyed by normalized label.
+///
+/// Definitions are used to resolve `[text][id]`, `[text][]` and shortcut
+/// `[id]` links/images, so link checking and orphan-asset detection see the
+/// same targets the renderer does.
+fn collect_definitions(lines: &[&str], front_matter_end: usize) -> HashMap<String, String> {
+    let mut definitions = HashMap::new();
+    let mut in_fence = false;
+
+    for (index, raw) in lines.iter().enumerate() {
+        if index < front_matter_end {
+            continue;
+        }
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some((label, target)) = parse_definition_line(raw) {
+            definitions.insert(label, target);
+        }
+    }
+    definitions
+}
+
+/// Parses a single-line reference definition and returns `(label, target)`.
+fn parse_definition_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+
+    let mut depth = 0i32;
+    let mut close = None;
+    for (index, ch) in chars.iter().enumerate() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(index);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    if chars.get(close + 1) != Some(&':') {
+        return None;
+    }
+
+    let label: String = chars[1..close].iter().collect();
+    let label = normalize_reference(&label);
+    // Footnote definitions are a different namespace.
+    if label.is_empty() || label.starts_with('^') {
+        return None;
+    }
+
+    let rest: String = chars[close + 2..].iter().collect();
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    // `<path with spaces>` is the CommonMark escape hatch for destinations.
+    let target = if let Some(inner) = rest.strip_prefix('<') {
+        inner.split_once('>')?.0
+    } else {
+        rest.split_whitespace().next()?
+    };
+    if target.is_empty() {
+        return None;
+    }
+    Some((label, target.to_string()))
+}
+
+fn normalize_reference(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Extracts inline, reference-style and shortcut links/images from one line.
 ///
 /// Inline code spans are skipped so `[x](y)` inside backticks is not reported
 /// as a real link.
-fn collect_links(line: &str, line_no: usize, out: &mut Vec<IndexLink>) {
-    let bytes: Vec<char> = line.chars().collect();
+fn collect_links(
+    line: &str,
+    line_no: usize,
+    definitions: &HashMap<String, String>,
+    out: &mut Vec<IndexLink>,
+) {
+    let chars: Vec<char> = line.chars().collect();
     let mut index = 0usize;
     let mut in_code = false;
 
-    while index < bytes.len() {
-        let ch = bytes[index];
+    while index < chars.len() {
+        let ch = chars[index];
         if ch == '`' {
             in_code = !in_code;
             index += 1;
@@ -674,10 +777,10 @@ fn collect_links(line: &str, line_no: usize, out: &mut Vec<IndexLink>) {
             continue;
         }
 
-        let is_image = ch == '!' && bytes.get(index + 1) == Some(&'[');
+        let is_image = ch == '!' && chars.get(index + 1) == Some(&'[');
         if ch == '[' || is_image {
             let open = if is_image { index + 1 } else { index };
-            if let Some((text, target, next)) = parse_link_target(&bytes, open) {
+            if let Some((text, target, next)) = parse_link_at(&chars, open, definitions) {
                 out.push(IndexLink {
                     target,
                     kind: if is_image { "image" } else { "link" }.to_string(),
@@ -692,10 +795,14 @@ fn collect_links(line: &str, line_no: usize, out: &mut Vec<IndexLink>) {
     }
 }
 
-/// Parses `[text](target)` starting at the `[` position.
+/// Parses one link starting at the `[` position.
 ///
-/// Returns the label, the target and the index just past the closing paren.
-fn parse_link_target(chars: &[char], open: usize) -> Option<(String, String, usize)> {
+/// Returns the label, resolved target and the index just past the construct.
+fn parse_link_at(
+    chars: &[char],
+    open: usize,
+    definitions: &HashMap<String, String>,
+) -> Option<(String, String, usize)> {
     let mut depth = 0i32;
     let mut close = None;
     for (offset, ch) in chars.iter().enumerate().skip(open) {
@@ -712,34 +819,201 @@ fn parse_link_target(chars: &[char], open: usize) -> Option<(String, String, usi
         }
     }
     let close = close?;
-    if chars.get(close + 1) != Some(&'(') {
+    let text: String = chars[open + 1..close].iter().collect();
+
+    // Inline form: `[text](target)`.
+    if chars.get(close + 1) == Some(&'(') {
+        let mut paren = 0i32;
+        let mut end = None;
+        for (offset, ch) in chars.iter().enumerate().skip(close + 1) {
+            match ch {
+                '(' => paren += 1,
+                ')' => {
+                    paren -= 1;
+                    if paren == 0 {
+                        end = Some(offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = end?;
+        let raw: String = chars[close + 2..end].iter().collect();
+        let target = clean_destination(&raw)?;
+        return Some((text.trim().to_string(), target, end + 1));
+    }
+
+    // Full or collapsed reference: `[text][id]` / `[text][]`.
+    if chars.get(close + 1) == Some(&'[') {
+        let ref_open = close + 1;
+        let ref_close = chars
+            .iter()
+            .enumerate()
+            .skip(ref_open + 1)
+            .find(|(_, ch)| **ch == ']')
+            .map(|(index, _)| index)?;
+        let reference: String = chars[ref_open + 1..ref_close].iter().collect();
+        let label = if reference.trim().is_empty() {
+            text.clone()
+        } else {
+            reference
+        };
+        let target = definitions.get(&normalize_reference(&label))?.clone();
+        return Some((
+            text.trim().to_string(),
+            target,
+            ref_close + 1,
+        ));
+    }
+
+    // Shortcut reference: `[id]`, only when a matching definition exists.
+    let target = definitions.get(&normalize_reference(&text))?.clone();
+    Some((text.trim().to_string(), target, close + 1))
+}
+
+/// Normalizes an inline destination: drops an optional title and unwraps
+/// `<...>` for destinations that contain spaces.
+fn clean_destination(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
         return None;
     }
-    let mut depth = 0i32;
-    let mut end = None;
-    for (offset, ch) in chars.iter().enumerate().skip(close + 1) {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = Some(offset);
-                    break;
-                }
-            }
-            _ => {}
+    let target = if let Some(inner) = raw.strip_prefix('<') {
+        inner.split_once('>')?.0
+    } else {
+        raw.split_whitespace().next()?
+    };
+    if target.is_empty() {
+        None
+    } else {
+        Some(target.to_string())
+    }
+}
+
+/// Replaces inline-code content with spaces while preserving byte length, so
+/// HTML scanning does not mistake example tags inside backticks for markup.
+fn mask_inline_code(line: &str) -> String {
+    let mut bytes = line.as_bytes().to_vec();
+    let mut in_code = false;
+    for (index, byte) in line.as_bytes().iter().enumerate() {
+        if *byte == b'`' {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            bytes[index] = b' ';
         }
     }
-    let end = end?;
-    let text: String = chars[open + 1..close].iter().collect();
-    let target: String = chars[close + 2..end].iter().collect();
-    let target = target.trim();
-    // Drop an optional title: `(url "title")`.
-    let target = target.split_whitespace().next().unwrap_or("").to_string();
-    if target.is_empty() {
-        return None;
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Collects `<img src="...">` references, which the Markdown scanner cannot
+/// see but the editor itself emits for resized and side-by-side images.
+fn collect_html_images(line: &str, line_no: usize, out: &mut Vec<IndexLink>) {
+    let masked = mask_inline_code(line);
+    let lower = masked.to_ascii_lowercase();
+    let mut search = 0usize;
+
+    while let Some(relative) = lower[search..].find("<img") {
+        let start = search + relative;
+        let after = lower.as_bytes().get(start + 4).copied();
+        if !matches!(
+            after,
+            Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') | Some(b'/') | Some(b'>')
+        ) {
+            search = start + 4;
+            continue;
+        }
+        let rest = &masked[start + 4..];
+        let Some(end) = rest.find('>') else {
+            break;
+        };
+        let attributes = parse_html_attributes(&rest[..end]);
+        if let Some(src) = attributes
+            .iter()
+            .find(|(name, _)| name == "src")
+            .map(|(_, value)| value.clone())
+        {
+            if !src.trim().is_empty() {
+                let alt = attributes
+                    .iter()
+                    .find(|(name, _)| name == "alt")
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or_default();
+                out.push(IndexLink {
+                    target: src,
+                    kind: "image".to_string(),
+                    text: alt,
+                    line: line_no,
+                });
+            }
+        }
+        search = start + 4 + end + 1;
     }
-    Some((text.trim().to_string(), target, end + 1))
+}
+
+/// Minimal HTML attribute parser for `<img>` tags.
+fn parse_html_attributes(tag: &str) -> Vec<(String, String)> {
+    let chars: Vec<char> = tag.chars().collect();
+    let mut attributes = Vec::new();
+    let mut index = 0usize;
+
+    while index < chars.len() {
+        while index < chars.len() && (chars[index].is_whitespace() || chars[index] == '/') {
+            index += 1;
+        }
+        let name_start = index;
+        while index < chars.len() && !chars[index].is_whitespace() && chars[index] != '=' {
+            index += 1;
+        }
+        if name_start == index {
+            index += 1;
+            continue;
+        }
+        let name: String = chars[name_start..index]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
+
+        while index < chars.len() && chars[index].is_whitespace() {
+            index += 1;
+        }
+        let mut value = String::new();
+        if index < chars.len() && chars[index] == '=' {
+            index += 1;
+            while index < chars.len() && chars[index].is_whitespace() {
+                index += 1;
+            }
+            if index < chars.len() && (chars[index] == '"' || chars[index] == '\'') {
+                let quote = chars[index];
+                index += 1;
+                let value_start = index;
+                while index < chars.len() && chars[index] != quote {
+                    index += 1;
+                }
+                value = chars[value_start..index].iter().collect();
+                if index < chars.len() {
+                    index += 1;
+                }
+            } else {
+                let value_start = index;
+                while index < chars.len() && !chars[index].is_whitespace() {
+                    index += 1;
+                }
+                value = chars[value_start..index].iter().collect();
+                // `<img src=a.png/>` — the slash is part of the tag, not the URL.
+                if value.ends_with('/') {
+                    value.pop();
+                }
+            }
+        }
+        if !name.is_empty() {
+            attributes.push((name, value));
+        }
+    }
+
+    attributes
 }
 
 /// One reminder parsed from a task list item.
@@ -978,6 +1252,57 @@ mod tests {
     #[test]
     fn links_inside_inline_code_are_ignored() {
         let doc = parse("写作 `[x](y.md)` 不是链接\n");
+        assert!(doc.links.is_empty());
+    }
+
+    #[test]
+    fn reference_links_and_images_resolve_against_definitions() {
+        let doc = parse(
+            "![图][shot] 和 [指南][guide] 以及 [shortcut]\n\n\
+             [shot]: assets/a.png \"标题\"\n\
+             [guide]: docs/guide.md\n\
+             [shortcut]: ../README.md\n",
+        );
+        let targets: Vec<&str> = doc.links.iter().map(|link| link.target.as_str()).collect();
+        assert!(targets.contains(&"assets/a.png"));
+        assert!(targets.contains(&"docs/guide.md"));
+        assert!(targets.contains(&"../README.md"));
+        // The definition lines must not be reported as shortcut links.
+        assert_eq!(doc.links.len(), 3);
+    }
+
+    #[test]
+    fn html_img_references_are_collected_for_orphan_detection() {
+        let doc = parse(
+            "<p align=\"center\">\n<img src=\"assets/images/a.png\" width=\"240\" />\n</p>\n\n\
+             正文 `<img src=\"assets/ignored.png\">` 不算。\n",
+        );
+        let images: Vec<&str> = doc
+            .links
+            .iter()
+            .filter(|link| link.kind == "image")
+            .map(|link| link.target.as_str())
+            .collect();
+        assert_eq!(images, vec!["assets/images/a.png"]);
+    }
+
+    #[test]
+    fn angle_bracket_destinations_with_spaces_are_kept_whole() {
+        let doc = parse("![图](<assets/my file.png>) [文档](<docs/a b.md> \"标题\")\n");
+        let targets: Vec<&str> = doc.links.iter().map(|link| link.target.as_str()).collect();
+        assert!(targets.contains(&"assets/my file.png"));
+        assert!(targets.contains(&"docs/a b.md"));
+    }
+
+    #[test]
+    fn definitions_inside_code_fences_are_not_collected() {
+        let doc = parse("```\n[shot]: assets/a.png\n```\n\n![图][shot]\n");
+        assert!(doc.links.is_empty());
+    }
+
+    #[test]
+    fn html_img_inside_inline_code_is_ignored() {
+        let doc = parse("示例 `<img src=\"a.png\">` 不是图片引用\n");
         assert!(doc.links.is_empty());
     }
 

@@ -27,6 +27,7 @@ import {
   Strikethrough,
 } from 'lucide-react';
 import type { AiScene } from '../../types';
+import { toggleOrderedListContinue } from '../../editor/list-commands';
 
 interface SelectionBubbleMenuProps {
   editor: Editor | null;
@@ -262,7 +263,7 @@ export function SelectionBubbleMenu({
         <BubbleButton
           title="有序列表"
           active={active.orderedList}
-          onClick={() => editor.chain().focus().toggleOrderedList().run()}
+          onClick={() => toggleOrderedListContinue(editor)}
         >
           <ListOrdered size={14} />
         </BubbleButton>

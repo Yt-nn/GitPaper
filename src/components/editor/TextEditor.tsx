@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { WrapText, Hash, FileCode2, Search, X, ChevronDown, ChevronUp } from 'lucide-react';
 import { languageOf } from '../../utils/file-kind';
+import { clearInternalCopy } from '../../editor/extensions/clipboard';
 
 interface TextEditorProps {
   path: string;
@@ -99,6 +100,37 @@ export function TextEditor({
   useEffect(() => {
     setFindIndex(0);
   }, [findQuery]);
+
+  // Publish review clicked an issue in a plain-text file (or Markdown source
+  // mode): select the reported line so the caret lands on the problem.
+  useEffect(() => {
+    if (!active) return;
+    const handler = (event: Event) => {
+      const info = (
+        event as CustomEvent<{ path: string; line: number; handled?: boolean }>
+      ).detail;
+      if (!info || info.path !== path || !info.line) return;
+      const target = textareaRef.current;
+      if (!target) return;
+
+      const lines = value.split('\n');
+      const lineIndex = Math.min(Math.max(0, info.line - 1), Math.max(0, lines.length - 1));
+      const start = lines
+        .slice(0, lineIndex)
+        .reduce((sum, line) => sum + line.length + 1, 0);
+      const end = start + (lines[lineIndex]?.length ?? 0);
+
+      target.focus();
+      target.setSelectionRange(start, end);
+      const computed = window.getComputedStyle(target);
+      const lineHeight = Number.parseFloat(computed.lineHeight) || 22;
+      target.scrollTop = Math.max(0, (lineIndex - 3) * lineHeight);
+      syncScroll();
+      info.handled = true;
+    };
+    window.addEventListener('gp-jump-source-line', handler);
+    return () => window.removeEventListener('gp-jump-source-line', handler);
+  }, [active, path, value, syncScroll]);
 
   const selectMatch = (index: number) => {
     if (matches.length === 0) return;
@@ -291,6 +323,8 @@ export function TextEditor({
           spellCheck={false}
           wrap={wrap ? 'soft' : 'off'}
           onChange={(event) => onChange(event.target.value)}
+          onCopy={clearInternalCopy}
+          onCut={clearInternalCopy}
           onScroll={syncScroll}
           onKeyDown={handleKeyDown}
         />

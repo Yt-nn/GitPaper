@@ -187,6 +187,126 @@ describe('Image path preservation', () => {
     expect(output).toContain('![Architecture](../assets/images/architecture.png)');
     expect(output).toContain('"Main window"');
   });
+
+  it('round-trips a resized image as HTML img with width', () => {
+    const source = '<img src="../assets/images/a.png" alt="Arch" width="420" />';
+
+    const parsed = parseMarkdown(source);
+    const paragraph = parsed.doc.content[0];
+    expect(paragraph.type).toBe('paragraph');
+    expect(paragraph.content?.[0].type).toBe('image');
+    expect(paragraph.content?.[0].attrs?.width).toBe(420);
+
+    const output = serializeMarkdown(parsed.doc);
+    expect(output.trim()).toBe('<img src="../assets/images/a.png" alt="Arch" width="420" />');
+  });
+
+  it('decodes HTML entities in image attributes exactly once', () => {
+    const source = '<img src="a.png" alt="Tom &amp; Jerry" title="A &lt; B" width="300" />';
+    const parsed = parseMarkdown(source);
+    const image = parsed.doc.content[0].content?.[0];
+    expect(image?.attrs?.alt).toBe('Tom & Jerry');
+    expect(image?.attrs?.title).toBe('A < B');
+
+    const output = serializeMarkdown(parsed.doc);
+    expect(output).toContain('alt="Tom &amp; Jerry"');
+    expect(output).toContain('title="A &lt; B"');
+    expect(output).toContain('width="300"');
+  });
+
+  it('keeps side-by-side images in one paragraph', () => {
+    const source = '<p align="center">\n<img src="a.png" width="240" />\n<img src="b.png" width="240" />\n</p>';
+
+    const parsed = parseMarkdown(source);
+    const paragraph = parsed.doc.content[0];
+    expect(paragraph.content?.map((node) => node.type)).toEqual(['image', 'image']);
+    expect(paragraph.content?.map((node) => node.attrs?.width)).toEqual([240, 240]);
+
+    const output = serializeMarkdown(parsed.doc);
+    expect(output).toContain('<img src="a.png" width="240" /><img src="b.png" width="240" />');
+  });
+
+  it('keeps an image row stable when only one image is resized', () => {
+    const doc: PMDoc = {
+      type: 'doc',
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'image', attrs: { src: 'a.png', alt: null, title: null, width: 240 } },
+            { type: 'image', attrs: { src: 'b.png', alt: null, title: null, width: null } },
+          ],
+        },
+      ],
+    };
+
+    const once = serializeMarkdown(doc);
+    // Mixing Markdown and HTML on one line would turn the whole line into an
+    // HTML block, so both images must be HTML here.
+    expect(once).toContain('<img src="a.png" width="240" /><img src="b.png" />');
+
+    const parsed = parseMarkdown(once);
+    const paragraph = parsed.doc.content[0];
+    expect(paragraph.content?.length).toBe(2);
+    expect(paragraph.content?.every((node) => node.type === 'image')).toBe(true);
+    expect(serializeMarkdown(parsed.doc)).toBe(once);
+  });
+
+  it('keeps percentage-width HTML images untouched', () => {
+    // A percentage cannot be turned into a pixel width, so the raw HTML must
+    // survive verbatim instead of becoming a wrongly sized image node.
+    const source = '<p align="center"><img src="a.png" width="50%"></p>';
+    expect(serializeMarkdown(parseMarkdown(source).doc).trim()).toBe(source);
+
+    const inlineSource = 'Logo: <img src="logo.png" width="40%"> here';
+    expect(serializeMarkdown(parseMarkdown(inlineSource).doc).trim()).toBe(inlineSource);
+  });
+
+  it('percent-encodes local paths that would break the Markdown grammar', () => {
+    const doc: PMDoc = {
+      type: 'doc',
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            {
+              type: 'image',
+              attrs: { src: 'assets/my photo #1.png', alt: 'a]b', title: null, width: null },
+            },
+          ],
+        },
+      ],
+    };
+    const output = serializeMarkdown(doc);
+    expect(output).toBe('![a\\]b](assets/my%20photo%20%231.png)\n');
+
+    // The encoded form is what a real parser sees, and a second serialization
+    // must not double-encode the `%`.
+    const parsed = parseMarkdown(output);
+    expect(parsed.doc.content[0].content?.[0].attrs?.src).toBe(
+      'assets/my%20photo%20%231.png',
+    );
+    expect(serializeMarkdown(parsed.doc)).toBe(output);
+  });
+
+  it('percent-encodes spaces in local link hrefs', () => {
+    const doc: PMDoc = {
+      type: 'doc',
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            {
+              type: 'text',
+              text: '指南',
+              marks: [{ type: 'link', attrs: { href: 'docs/my guide.md', title: null } }],
+            },
+          ],
+        },
+      ],
+    };
+    expect(serializeMarkdown(doc)).toBe('[指南](docs/my%20guide.md)\n');
+  });
 });
 
 describe('Link preservation', () => {
@@ -478,5 +598,12 @@ describe('Edge cases', () => {
     expect(output).toContain('# 中文标题');
     expect(output).toContain('**粗体**');
     expect(output).toContain('*斜体*');
+  });
+});
+
+describe('ordered list numbering', () => {
+  it('preserves a non-1 start after a paragraph interruption', () => {
+    const source = '1. one\n2. two\n\nparagraph\n\n3. three\n4. four\n';
+    expect(roundTrip(source)).toBe(source);
   });
 });

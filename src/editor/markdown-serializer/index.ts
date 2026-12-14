@@ -30,6 +30,71 @@ function escapeHtml(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+/** Escapes an HTML attribute value. */
+function escapeAttribute(value: string): string {
+  return escapeHtml(value).replace(/"/g, '&quot;');
+}
+
+/** Targets that must not be treated as repository-relative paths. */
+function isExternalTarget(target: string): boolean {
+  return (
+    /^[a-z][a-z0-9+.-]*:/i.test(target) ||
+    target.startsWith('//') ||
+    target.startsWith('#')
+  );
+}
+
+/** Decodes `%20`-style escapes; malformed input is kept verbatim. */
+function decodePercent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Encodes a local Markdown destination.
+ *
+ * A path such as `assets/my photo.png` is valid on disk but breaks the inline
+ * link grammar: CommonMark stops the destination at whitespace, so the file
+ * becomes plain text after the next open. Percent-encoding keeps the exact
+ * path while staying valid Markdown (and on GitHub).
+ *
+ * `keepAnchor` distinguishes links (`a.md#section`, where `#` is a fragment)
+ * from image paths (`#` is part of the file name and must be encoded).
+ */
+function encodeLocalTarget(target: string, keepAnchor = true): string {
+  if (!target || isExternalTarget(target)) return target;
+  const hash = keepAnchor ? target.indexOf('#') : -1;
+  const pathPart = hash === -1 ? target : target.slice(0, hash);
+  const anchor = hash === -1 ? null : target.slice(hash + 1);
+  const decoded = decodePercent(pathPart);
+  const encoded = decoded
+    .replace(/%/g, '%25')
+    .replace(/ /g, '%20')
+    .replace(/#/g, '%23')
+    .replace(/\?/g, '%3F')
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29')
+    .replace(/\[/g, '%5B')
+    .replace(/\]/g, '%5D')
+    .replace(/</g, '%3C')
+    .replace(/>/g, '%3E')
+    .replace(/"/g, '%22');
+  return anchor === null ? encoded : `${encoded}#${anchor}`;
+}
+
+/** Escapes characters that would terminate the Markdown image alt text. */
+function escapeAltText(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/\[/g, '\\[').replace(/\]/g, '\\]');
+}
+
+/** Escapes a quoted link/image title. */
+function escapeTitle(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
 /** Joins sibling blocks the same way the document body does. */
 function joinSerializedChildren(nodes: PMNode[]): string {
   const parts: { kind: string; text: string }[] = [];
@@ -47,6 +112,9 @@ function joinSerializedChildren(nodes: PMNode[]): string {
       return;
     }
     const prev = parts[index - 1].kind;
+    // Adjacent lists of the same kind are emitted as one continuous list. A
+    // blank line would make CommonMark treat them as one *loose* list anyway,
+    // so the single newline keeps the original tight spacing.
     const sameList =
       (prev === 'bulletList' && part.kind === 'bulletList') ||
       (prev === 'taskList' && part.kind === 'taskList') ||
@@ -86,6 +154,8 @@ export function serializeMarkdown(doc: PMDoc, options: SerializeOptions = {}): s
     }
     const prev = kinds[index - 1];
     const current = kinds[index];
+    // See joinSerializedChildren: a blank line would not separate two ordered
+    // lists in CommonMark, it would only make the merged list loose.
     const sameList =
       (prev === 'bulletList' && current === 'bulletList') ||
       (prev === 'taskList' && current === 'taskList') ||
@@ -116,7 +186,20 @@ export function serializeMarkdown(doc: PMDoc, options: SerializeOptions = {}): s
 function serializeBlock(node: PMNode, indent: string): string | null {
   switch (node.type) {
     case 'paragraph': {
-      const text = serializeInline(node.content ?? []);
+      const content = node.content ?? [];
+      // A paragraph holding a resized image is written fully as HTML. Mixing
+      // `![alt](src)` with `<img>` on one line would make the whole line an
+      // HTML block on re-parse, swallowing the Markdown image next to it.
+      const resized = content.some(
+        (child) => child.type === 'image' && imageWidth(child) !== null,
+      );
+      const text = resized
+        ? content
+            .map((child) =>
+              child.type === 'image' ? serializeImageHtml(child) : serializeInline([child]),
+            )
+            .join('')
+        : serializeInline(content);
       return text ? indent + text : '';
     }
 
@@ -389,25 +472,53 @@ function wrapMark(inner: string, type: PMMark['type'], node: PMNode): string {
     case 'link': {
       const mark = (node.marks ?? []).find((m) => m.type === 'link');
       const href = String(mark?.attrs?.href ?? '');
-      const title = mark?.attrs?.title ? ` "${String(mark.attrs.title)}"` : '';
-      return `[${inner}](${href}${title})`;
+      const title = mark?.attrs?.title
+        ? ` "${escapeTitle(String(mark.attrs.title))}"`
+        : '';
+      return `[${inner}](${encodeLocalTarget(href)}${title})`;
     }
     default:
       return inner;
   }
 }
 
+/** Pixel width stored by the editor's resize handles, or null. */
+function imageWidth(node: PMNode): number | null {
+  const width = Number(node.attrs?.width);
+  return Number.isFinite(width) && width > 0 ? width : null;
+}
+
+/** `<img …>` form used for resized images (and image rows). */
+function serializeImageHtml(node: PMNode): string {
+  const src = String(node.attrs?.src ?? '');
+  if (!src || /^(blob:|data:)/i.test(src)) return '';
+  const alt = String(node.attrs?.alt ?? '');
+  const title = node.attrs?.title ? String(node.attrs.title) : '';
+  const width = imageWidth(node);
+  const altAttr = alt ? ` alt="${escapeAttribute(alt)}"` : '';
+  const titleAttr = title ? ` title="${escapeAttribute(title)}"` : '';
+  const widthAttr = width ? ` width="${Math.round(width)}"` : '';
+  return `<img src="${escapeAttribute(encodeLocalTarget(src, false))}"${altAttr}${titleAttr}${widthAttr} />`;
+}
+
 function serializeInlineLeaf(node: PMNode): string {
   if (node.type === 'hardBreak') return '  \n';
 
   if (node.type === 'image') {
+    // A resized image is written as HTML: Markdown has no portable width
+    // attribute, and GitHub renders `<img width>` faithfully. Multiple images
+    // in one paragraph therefore line up side by side.
+    if (imageWidth(node) !== null) return serializeImageHtml(node);
+
     const src = String(node.attrs?.src ?? '');
     // Optimistic paste uses blob:/data: URLs until disk write finishes — never
     // let those leak into the Markdown file.
     if (!src || /^(blob:|data:)/i.test(src)) return '';
-    const alt = String(node.attrs?.alt ?? '');
-    const title = node.attrs?.title ? ` "${String(node.attrs.title)}"` : '';
-    return `![${alt}](${src}${title})`;
+    const alt = escapeAltText(String(node.attrs?.alt ?? ''));
+    const title = node.attrs?.title
+      ? ` "${escapeTitle(String(node.attrs.title))}"`
+      : '';
+    return `![${alt}](${encodeLocalTarget(src, false)}${title})`;
   }
 
   if (node.type === 'inlineMath') {

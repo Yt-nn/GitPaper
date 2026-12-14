@@ -88,6 +88,10 @@ async function call<T>(
 export const settingsGet = () => call<AppSettings>('settings_get');
 export const settingsSave = (settings: AppSettings) =>
   call<void>('settings_save', { settings });
+export const reviewIgnoredLoad = (root: string) =>
+  call<string[]>('review_ignored_load', { root });
+export const reviewIgnoredSave = (root: string, keys: string[]) =>
+  call<void>('review_ignored_save', { root, keys });
 export const recentWorkspacesList = () => call<RecentWorkspace[]>('recent_workspaces_list');
 export const recentWorkspacesRemove = (root: string) =>
   call<void>('recent_workspaces_remove', { root });

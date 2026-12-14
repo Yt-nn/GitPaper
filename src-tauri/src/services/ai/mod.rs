@@ -123,7 +123,7 @@ impl AiService {
         // phase is bounded, so an unreachable host fails fast instead of
         // hanging the UI.
         let client = reqwest::Client::builder()
-            .user_agent("GitPaper/0.1.1")
+            .user_agent("GitPaper/0.1.3")
             .connect_timeout(Duration::from_secs(15))
             .build()?;
         Ok(Self { client })

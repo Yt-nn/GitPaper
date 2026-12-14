@@ -83,7 +83,7 @@ export function GitHistoryPanel({ onClose }: GitHistoryPanelProps) {
 
   return (
     <div
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/35"
+      className="fixed inset-x-0 bottom-0 top-12 z-[70] flex items-center justify-center bg-black/35"
       onClick={onClose}
     >
       <div

@@ -46,6 +46,7 @@ pub fn run() {
                     false,
                 ))),
                 repo_index: Mutex::new(services::index::RepoIndex::new()),
+                index_generation: std::sync::atomic::AtomicU64::new(0),
                 reminders: Mutex::new(reminders),
                 reminder_card: Mutex::new(None),
                 reminder_fire_lock: Mutex::new(()),
@@ -73,9 +74,11 @@ pub fn run() {
                 }
                 if commands::is_app_ready() {
                     api.prevent_close();
-                    // With a working tray, closing means "hide"; the tray menu
-                    // and its "退出" item are the only ways to quit.
-                    let event = if commands::tray_ready() {
+                    // Closing means "hide" only when the user kept the tray
+                    // behavior; otherwise the frontend saves and exits.
+                    let hide =
+                        commands::tray_ready() && commands::close_to_tray_enabled(window.app_handle());
+                    let event = if hide {
                         "app-hide-requested"
                     } else {
                         "app-close-requested"
@@ -89,6 +92,8 @@ pub fn run() {
             commands::app_exit,
             commands::settings_get,
             commands::settings_save,
+            commands::review_ignored_load,
+            commands::review_ignored_save,
             commands::recent_workspaces_list,
             commands::recent_workspaces_remove,
             commands::auth_state,

@@ -96,6 +96,7 @@ export function AiPromptBar({
         ? { startIndex: payload.startIndex, endIndex: payload.endIndex }
         : null,
       ownerPath: ownerPath ?? null,
+      documentSignature: JSON.stringify(editor.getJSON()),
     });
   };
 

@@ -5,8 +5,9 @@ import { FileText, Loader2 } from 'lucide-react';
 
 import { TopBar } from './components/layout/TopBar';
 import { TitleBarOverlay } from './components/layout/WindowControls';
+import { FileDropOverlay } from './components/layout/FileDropOverlay';
 import { SettingsDialog } from './components/layout/SettingsDialog';
-import { LoginScreen } from './components/repository/LoginScreen';
+import { ConnectDialog } from './components/repository/ConnectDialog';
 import { RepositoryPicker } from './components/repository/RepositoryPicker';
 import { FileExplorer } from './components/file-explorer/FileExplorer';
 import { TabBar } from './components/editor/TabBar';
@@ -33,10 +34,7 @@ import type { PMDoc } from './editor/types';
 import type { ReminderView } from './types';
 import * as api from './services/api';
 
-type Screen = 'login' | 'picker' | 'workspace';
-
 export default function App() {
-  const auth = useAppStore((s) => s.auth);
   const authLoading = useAppStore((s) => s.authLoading);
   const refreshAuth = useAppStore((s) => s.refreshAuth);
   const workspace = useAppStore((s) => s.workspace);
@@ -64,8 +62,9 @@ export default function App() {
   const refreshGit = useGitStore((s) => s.refresh);
   const resetGit = useGitStore((s) => s.reset);
 
-  const [screen, setScreen] = useState<Screen>('login');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [connectReason, setConnectReason] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [healthOpen, setHealthOpen] = useState(false);
   const [askOpen, setAskOpen] = useState(false);
@@ -105,12 +104,18 @@ export default function App() {
     void listen('app-close-requested', async () => {
       const doc = useDocumentStore.getState();
       if (doc.tabs.some((t) => t.dirty)) {
-        try {
-          await doc.saveAll();
-        } catch (error) {
+        // A stuck save (pending image write, slow disk) must not make Quit
+        // unreachable. After the grace period, ask instead of waiting forever.
+        const saved = await Promise.race([
+          doc.saveAll().then(() => true).catch(() => false),
+          new Promise<boolean>((resolve) => {
+            window.setTimeout(() => resolve(false), 8000);
+          }),
+        ]);
+        if (!saved) {
           const confirmed = await api.dialogConfirm(
-            '有未保存的内容',
-            `部分文档保存失败：${(error as Error).message}\n\n仍要退出吗？这些修改将丢失。`,
+            '仍在保存',
+            '部分文档还没有写入磁盘（或写入失败）。\n\n仍要退出吗？这些修改将丢失。',
           );
           if (!confirmed) return;
         }
@@ -125,22 +130,16 @@ export default function App() {
     return () => unlisten?.();
   }, []);
 
-  // Closing the window hides it into the tray. Save first so the hidden app
-  // never holds stale on-disk content; if a save fails, ask before hiding.
+  // Closing the window hides it into the tray. Saving must not sit in front of
+  // the hide action: a pending image upload can wait up to 60s, during which a
+  // second click on X appears to do nothing. The webview stays alive while
+  // hidden, so the save continues in the background and autosave retries.
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     void listen('app-hide-requested', async () => {
       const doc = useDocumentStore.getState();
       if (doc.tabs.some((t) => t.dirty)) {
-        try {
-          await doc.saveAll();
-        } catch (error) {
-          const confirmed = await api.dialogConfirm(
-            '有未保存的内容',
-            `部分文档保存失败：${(error as Error).message}\n\n仍要最小化到托盘吗？修改会保留在编辑器中。`,
-          );
-          if (!confirmed) return;
-        }
+        void doc.saveAll().catch(() => undefined);
       }
       try {
         await api.appHideToTray();
@@ -177,17 +176,20 @@ export default function App() {
     return () => unlisten?.();
   }, [pushToast]);
 
-  // Decide which screen to show.
+  // Remote operations ask for credentials on demand instead of gating startup.
+  const openConnect = useCallback((reason?: string | null) => {
+    setConnectReason(reason ?? null);
+    setConnectOpen(true);
+  }, []);
+
   useEffect(() => {
-    if (!bootstrapped) return;
-    if (workspace) {
-      setScreen('workspace');
-    } else if (auth.authenticated) {
-      setScreen('picker');
-    } else {
-      setScreen('login');
-    }
-  }, [bootstrapped, workspace, auth.authenticated]);
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{ reason?: string }>).detail;
+      openConnect(detail?.reason ?? null);
+    };
+    window.addEventListener('gp-connect-required', handler);
+    return () => window.removeEventListener('gp-connect-required', handler);
+  }, [openConnect]);
 
   // Restore the last workspace on startup, exactly once. Without the guard the
   // effect would re-run after `closeWorkspace()` and immediately reopen the
@@ -594,13 +596,18 @@ export default function App() {
     const session = settings.sessionTabs[workspace.root];
     if (!session || session.paths.length === 0) return;
     void (async () => {
+      const root = workspace.root;
       for (const path of session.paths.slice(0, 12)) {
+        // Stop restoring if the user switched repositories mid-loop; the
+        // remaining paths belong to the old repository.
+        if (useAppStore.getState().workspace?.root !== root) return;
         try {
           await openDocument(path);
         } catch {
           // File may have been moved; skip.
         }
       }
+      if (useAppStore.getState().workspace?.root !== root) return;
       if (session.activePath) {
         useDocumentStore.getState().setActive(session.activePath);
       }
@@ -685,8 +692,7 @@ export default function App() {
       // backend failure but still return to the picker.
       pushToast({ kind: 'error', message: `关闭仓库失败：${(error as Error).message}` });
     }
-    setScreen(auth.authenticated ? 'picker' : 'login');
-  }, [closeAll, pushToast, auth.authenticated]);
+  }, [closeAll, pushToast]);
 
   const handleDocChange = useCallback(
     (path: string, doc: PMDoc) => {
@@ -746,36 +752,35 @@ export default function App() {
     );
   }
 
-  if (screen === 'login') {
-    return (
-      <>
-        <TitleBarOverlay />
-        <LoginScreen
-          onLoggedIn={() => setScreen('picker')}
-          onOpened={() => setScreen('workspace')}
-        />
-        <Toasts />
-      </>
-    );
-  }
-
-  if (screen === 'picker' || !workspace) {
+  if (!workspace) {
     return (
       <>
         <div className="flex h-full flex-col">
           <TopBar
             minimal
             onOpenSettings={() => setSettingsOpen(true)}
-            onSwitchRepository={() => setScreen('picker')}
+            onSwitchRepository={() => undefined}
           />
           <div className="min-h-0 flex-1">
-            <RepositoryPicker
-              onOpened={() => setScreen('workspace')}
-              onLogin={() => setScreen('login')}
-            />
+            <RepositoryPicker onConnect={() => openConnect()} />
           </div>
         </div>
-        {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
+        {settingsOpen && (
+          <SettingsDialog
+            onClose={() => setSettingsOpen(false)}
+            onOpenConnect={() => {
+              setSettingsOpen(false);
+              openConnect();
+            }}
+          />
+        )}
+        <ConnectDialog
+          open={connectOpen}
+          reason={connectReason}
+          onClose={() => setConnectOpen(false)}
+          onConnected={() => setConnectOpen(false)}
+        />
+        <FileDropOverlay />
         <Toasts />
       </>
     );
@@ -797,6 +802,7 @@ export default function App() {
       <TopBar
         onOpenSettings={() => setSettingsOpen(true)}
         onSwitchRepository={() => void handleSwitchRepository()}
+        onOpenConnect={() => openConnect()}
         onOpenPublish={() => {
           void useAppStore.getState().updateSettings({ focusMode: false });
           setPublishOpen(true);
@@ -1000,7 +1006,21 @@ export default function App() {
         />
       </div>
 
-      {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
+      {settingsOpen && (
+        <SettingsDialog
+          onClose={() => setSettingsOpen(false)}
+          onOpenConnect={() => {
+            setSettingsOpen(false);
+            openConnect();
+          }}
+        />
+      )}
+      <ConnectDialog
+        open={connectOpen}
+        reason={connectReason}
+        onClose={() => setConnectOpen(false)}
+        onConnected={() => setConnectOpen(false)}
+      />
       {historyOpen && <GitHistoryPanel onClose={() => setHistoryOpen(false)} />}
       {healthOpen && (
         <DocsHealthPanel
@@ -1037,6 +1057,7 @@ export default function App() {
           onOpenFile={(path, line, text) => void handleOpenReminder(path, line, text)}
         />
       )}
+      <FileDropOverlay />
       <Toasts />
     </div>
   );

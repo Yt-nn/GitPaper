@@ -95,6 +95,9 @@ pub fn build_from(
         errors,
         warnings,
         built_at: chrono::Utc::now().timestamp(),
+        // The caller knows whether the index finished building; default to
+        // false so an incomplete report can never enable destructive cleanup.
+        index_ready: false,
     })
 }
 
@@ -347,6 +350,11 @@ pub fn fixes_from(root: &Path, docs: &[DocIndex]) -> AppResult<Vec<HealthFix>> {
         let Ok(content) = std::fs::read_to_string(&absolute) else {
             continue;
         };
+        let modified_at = std::fs::metadata(&absolute)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as i64);
 
         // 1. Normalize heading levels so the outline has no gaps.
         if let Some((fixed, changed)) = normalize_heading_levels(&content) {
@@ -357,6 +365,7 @@ pub fn fixes_from(root: &Path, docs: &[DocIndex]) -> AppResult<Vec<HealthFix>> {
                 label: "修正标题层级跳跃".into(),
                 content: fixed,
                 changed_lines: changed,
+                modified_at,
             });
         }
 
@@ -370,6 +379,7 @@ pub fn fixes_from(root: &Path, docs: &[DocIndex]) -> AppResult<Vec<HealthFix>> {
                 label: "为图片补上替代文字".into(),
                 content: fixed,
                 changed_lines: changed,
+                modified_at,
             });
         }
     }
@@ -377,8 +387,18 @@ pub fn fixes_from(root: &Path, docs: &[DocIndex]) -> AppResult<Vec<HealthFix>> {
     Ok(out)
 }
 
+/// Restores the file's original line ending after a fix that works on LF text.
+fn restore_line_endings(text: String, crlf: bool) -> String {
+    if crlf {
+        text.replace('\n', "\r\n")
+    } else {
+        text
+    }
+}
+
 /// Rewrites headings so each level is at most one deeper than the previous.
 fn normalize_heading_levels(content: &str) -> Option<(String, usize)> {
+    let crlf = content.contains("\r\n");
     let mut out: Vec<String> = Vec::new();
     let mut previous = 0u8;
     let mut changed = 0usize;
@@ -424,11 +444,12 @@ fn normalize_heading_levels(content: &str) -> Option<(String, usize)> {
     if changed == 0 {
         return None;
     }
-    Some((out.join("\n"), changed))
+    Some((restore_line_endings(out.join("\n"), crlf), changed))
 }
 
 /// Adds a file-name-derived alt text to images that have none.
 fn fill_image_alt(content: &str) -> Option<(String, usize)> {
+    let crlf = content.contains("\r\n");
     let mut changed = 0usize;
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_fence = false;
@@ -486,7 +507,7 @@ fn fill_image_alt(content: &str) -> Option<(String, usize)> {
     }
     // `split('\n')` yields a trailing empty element for a file that ends with a
     // newline; joining restores the original byte layout exactly.
-    Some((out_lines.join("\n"), changed))
+    Some((restore_line_endings(out_lines.join("\n"), crlf), changed))
 }
 
 #[cfg(test)]
@@ -507,6 +528,15 @@ mod tests {
         let (fixed, changed) = normalize_heading_levels(input).unwrap();
         assert_eq!(changed, 1);
         assert!(fixed.contains("## C"));
+    }
+
+    #[test]
+    fn fixes_preserve_crlf_line_endings() {
+        let (fixed, _) = normalize_heading_levels("# A\r\n\r\n### C\r\n").unwrap();
+        assert_eq!(fixed, "# A\r\n\r\n## C\r\n");
+
+        let (alt, _) = fill_image_alt("![](assets/a.png)\r\n").unwrap();
+        assert_eq!(alt, "![a](assets/a.png)\r\n");
     }
 
     #[test]

@@ -32,6 +32,16 @@ pub fn build(root: &Path, docs: &[DocLinkSnapshot]) -> AppResult<PublishReview> 
     // review describes what is on disk right now — a stale "链接目标不存在" on a
     // file the user just added is worse than no check at all.
     let mut snapshot: Vec<DocLinkSnapshot> = docs.to_vec();
+    // A deleted document (or the old path of a rename) no longer exists. Its
+    // stale links must not be checked, otherwise deleting two documents that
+    // link to each other reports those links as broken and blocks the publish.
+    snapshot.retain(|doc| {
+        !status.files.iter().any(|file| {
+            (file.status == GitFileStatusKind::Deleted && file.path == doc.path)
+                || (file.status == GitFileStatusKind::Renamed
+                    && file.old_path.as_deref() == Some(doc.path.as_str()))
+        })
+    });
     for file in &status.files {
         if !index::is_markdown_path(&file.path) {
             continue;
@@ -90,7 +100,7 @@ pub fn build(root: &Path, docs: &[DocLinkSnapshot]) -> AppResult<PublishReview> 
             .unwrap_or((0, 0));
 
         let sections = if is_markdown {
-            section_changes(root, &file.path, &file.status)
+            section_changes(root, &file.path, file.old_path.as_deref(), &file.status)
         } else {
             Vec::new()
         };
@@ -123,6 +133,9 @@ pub fn build(root: &Path, docs: &[DocLinkSnapshot]) -> AppResult<PublishReview> 
         publish_paths.insert(file.path.clone());
         if file.status == GitFileStatusKind::Deleted {
             removed_targets.insert(file.path.clone());
+        }
+        for old in &file.old_paths {
+            removed_targets.insert(old.clone());
         }
         if let Some(old) = &file.old_path {
             removed_targets.insert(old.clone());
@@ -159,8 +172,16 @@ fn status_name(kind: GitFileStatusKind) -> &'static str {
 /// Compares the HEAD version of a file with the working tree, section by
 /// section. This is what makes the review readable for writers: they see
 /// "「安装」这一节改了 3 行" instead of a line-number diff.
-fn section_changes(root: &Path, path: &str, status: &GitFileStatusKind) -> Vec<SectionChange> {
-    let old = GitService::head_file_content(root, path).unwrap_or_default();
+fn section_changes(
+    root: &Path,
+    path: &str,
+    old_path: Option<&str>,
+    status: &GitFileStatusKind,
+) -> Vec<SectionChange> {
+    // A rename has no HEAD content under the new path; compare against the old
+    // path so the panel shows the real edits instead of "whole file added".
+    let head_path = old_path.unwrap_or(path);
+    let old = GitService::head_file_content(root, head_path).unwrap_or_default();
 
     // A read failure must not be treated as "the file is now empty": that would
     // report every section as deleted. Returning no section detail is honest —
@@ -372,7 +393,7 @@ fn check_secrets(
 
     for (line_index, line) in content.lines().enumerate() {
         for (pattern, label) in SECRET_PATTERNS {
-            if let Some(position) = line.find(pattern) {
+            if let Some(position) = find_secret_pattern(line, pattern) {
                 // Report the location but never echo the secret itself.
                 let masked = mask_secret(&line[position..]);
                 issues.push(ReviewIssue {
@@ -388,6 +409,54 @@ fn check_secrets(
             }
         }
     }
+}
+
+/// Finds a token prefix with word boundaries.
+///
+/// A plain substring search turns everyday prose into a publish blocker:
+/// `task-list` and `risk-management` both contain `sk-`. Requiring a
+/// non-alphanumeric boundary before the prefix and an alphanumeric body after
+/// it keeps real keys (`sk-proj-…`, `ghp_…`, `AKIA…`) while ignoring English
+/// words that merely end in those letters.
+fn find_secret_pattern(line: &str, pattern: &str) -> Option<usize> {
+    if pattern.starts_with("-----BEGIN") {
+        return line.find(pattern);
+    }
+
+    let mut search_from = 0usize;
+    while let Some(relative) = line[search_from..].find(pattern) {
+        let start = search_from + relative;
+        let before_ok = line[..start]
+            .chars()
+            .next_back()
+            .map(|ch| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
+            .unwrap_or(true);
+        let after = &line[start + pattern.len()..];
+        let after_ok = after
+            .chars()
+            .next()
+            .map(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+            .unwrap_or(false);
+        if before_ok && after_ok {
+            return Some(start);
+        }
+        search_from = start + pattern.len();
+    }
+    None
+}
+
+/// Stable identity for an issue, matching the frontend's ignore-list key.
+///
+/// Line numbers are intentionally excluded so an ignored false positive stays
+/// ignored after edits above it shift the line down.
+pub fn issue_key(issue: &ReviewIssue) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        issue.kind,
+        issue.path,
+        issue.message,
+        issue.detail.as_deref().unwrap_or("")
+    )
 }
 
 /// Keeps only the recognizable prefix so the user can locate the line without
@@ -446,9 +515,73 @@ mod tests {
     }
 
     #[test]
+    fn secret_prefixes_respect_word_boundaries() {
+        // English words containing `sk-` must not block a publish.
+        assert!(find_secret_pattern("a task-list and risk-management note", "sk-").is_none());
+        assert!(find_secret_pattern("see sk-proj-abc123", "sk-").is_some());
+        assert!(find_secret_pattern("ghp_abc123", "ghp_").is_some());
+        assert!(find_secret_pattern("token: AKIAABCDEF", "AKIA").is_some());
+    }
+
+    #[test]
     fn line_delta_counts_changed_lines() {
         let (adds, dels) = line_delta("a\nb\nc\n", "a\nB\nc\nd\n");
         assert_eq!(adds, 2);
         assert_eq!(dels, 1);
+    }
+
+    #[test]
+    fn deleting_mutually_linked_documents_does_not_report_their_links() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gitpaper-review-delete-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let repo = git2::Repository::init(&dir).unwrap();
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("user.name", "GitPaper Test").unwrap();
+            config
+                .set_str("user.email", "gitpaper-test@example.com")
+                .unwrap();
+        }
+        fs::write(dir.join("a.md"), "# A\n\n见 [B](b.md)\n").unwrap();
+        fs::write(dir.join("b.md"), "# B\n\n见 [A](a.md)\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("a.md")).unwrap();
+        index.add_path(std::path::Path::new("b.md")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let signature = repo.signature().unwrap();
+        repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])
+            .unwrap();
+
+        let mut repo_index = index::RepoIndex::new();
+        repo_index.build(&dir).unwrap();
+        let snapshot = repo_index.link_snapshot();
+
+        fs::remove_file(dir.join("a.md")).unwrap();
+        fs::remove_file(dir.join("b.md")).unwrap();
+
+        let review = build(&dir, &snapshot).unwrap();
+        assert!(
+            !review
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "broken_link"),
+            "deleted documents must not block the publish: {:?}",
+            review.issues
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

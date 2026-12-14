@@ -67,6 +67,13 @@ export interface Toast {
 
 let toastId = 0;
 
+/**
+ * Serializes settings writes. `settings_save` stores the whole object, so two
+ * overlapping writes (session-tab persistence + a theme toggle, for example)
+ * could otherwise land out of order and drop one of the changes.
+ */
+let settingsSaveChain: Promise<unknown> = Promise.resolve();
+
 const defaultSettings: AppSettings = {
   theme: 'system',
   showAllFiles: false,
@@ -76,6 +83,7 @@ const defaultSettings: AppSettings = {
   editorFontSize: 16,
   editorSpellCheck: false,
   focusMode: false,
+  closeToTray: true,
   editorLayout: 'tech',
   assetPlacement: 'repo',
   sessionTabs: {},
@@ -119,7 +127,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   logout: async (provider, login) => {
     const auth = await api.authLogout(provider, login);
     set({ auth });
-    get().pushToast({ kind: 'info', message: '已退出登录' });
+    get().pushToast({ kind: 'info', message: '已断开连接' });
   },
 
   workspace: null,
@@ -160,18 +168,26 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const next = { ...previous, ...patch };
     set({ settings: next });
     if (patch.showAllFiles !== undefined) set({ showAllFiles: patch.showAllFiles });
-    try {
-      await api.settingsSave(next);
-      return true;
-    } catch (error) {
-      // Do not leave the UI showing a value the backend rejected.
-      set({ settings: previous, showAllFiles: previous.showAllFiles });
-      get().pushToast({
-        kind: 'error',
-        message: `保存设置失败：${(error as Error).message}`,
-      });
-      return false;
-    }
+
+    const task = settingsSaveChain.catch(() => undefined).then(async () => {
+      try {
+        await api.settingsSave(next);
+        return true;
+      } catch (error) {
+        // Revert only when this snapshot is still the current UI state; a
+        // newer patch may already have replaced it.
+        if (get().settings === next) {
+          set({ settings: previous, showAllFiles: previous.showAllFiles });
+        }
+        get().pushToast({
+          kind: 'error',
+          message: `保存设置失败：${(error as Error).message}`,
+        });
+        return false;
+      }
+    });
+    settingsSaveChain = task;
+    return task;
   },
 
   sidebarWidth: 260,

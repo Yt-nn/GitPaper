@@ -27,6 +27,8 @@ export interface DocumentTab {
   frontMatter: string | null;
   /** Last content written to / read from disk. */
   savedContent: string;
+  /** Disk line ending, preserved on save (CRLF files stay CRLF). */
+  lineEnding: '\n' | '\r\n';
   /** Disk mtime (ms) when the file was last read or written. */
   diskModifiedAt: number | null;
   dirty: boolean;
@@ -61,6 +63,11 @@ interface DocumentStore {
   tabs: DocumentTab[];
   activePath: string | null;
   loading: boolean;
+  /**
+   * Incremented whenever the workspace is closed. Reads that started before
+   * the switch must not append a tab from the previous repository afterwards.
+   */
+  workspaceGeneration: number;
 
   openDocument: (path: string) => Promise<void>;
   /** Opens (or focuses) a read-only diff tab. */
@@ -105,17 +112,45 @@ const inFlightSaves = new Map<string, Promise<void>>();
 /** Debounced dirty reconciliation timers (avoid serializing on every keystroke). */
 const dirtyTimers = new Map<string, number>();
 
+/**
+ * In-flight document reads keyed by path.
+ *
+ * Session restore and a user click can race on the same path; without this
+ * guard both reads finish and append two tabs for one file.
+ */
+const openingDocuments = new Map<string, Promise<void>>();
+
 function titleOf(path: string): string {
   const parts = path.split('/');
   return parts[parts.length - 1] || path;
 }
 
+/** Detects the line ending used by the first newline in a file. */
+function detectLineEnding(content: string): '\n' | '\r\n' {
+  const newline = content.indexOf('\n');
+  return newline > 0 && content[newline - 1] === '\r' ? '\r\n' : '\n';
+}
+
+/** In-memory text is always LF; the disk convention is re-applied on save. */
+function toLf(text: string): string {
+  return text.replace(/\r\n/g, '\n');
+}
+
+/** Rewrites every newline to the tab's on-disk convention. */
+function applyLineEnding(text: string, ending: '\n' | '\r\n'): string {
+  const normalized = text.replace(/\r\n/g, '\n');
+  return ending === '\r\n' ? normalized.replace(/\n/g, '\r\n') : normalized;
+}
+
 /** Serializes a tab's current editor state back to its on-disk text form. */
 export function tabToText(tab: DocumentTab): string {
   if (tab.kind === 'diff') return '';
-  if (tab.kind === 'text') return tab.sourceText;
-  if (tab.sourceMode) return tab.sourceText;
-  return serializeMarkdown(tab.doc, { frontMatter: tab.frontMatter });
+  if (tab.kind === 'text') return applyLineEnding(tab.sourceText, tab.lineEnding);
+  if (tab.sourceMode) return applyLineEnding(tab.sourceText, tab.lineEnding);
+  return applyLineEnding(
+    serializeMarkdown(tab.doc, { frontMatter: tab.frontMatter }),
+    tab.lineEnding,
+  );
 }
 
 /** Collects repo-relative image paths still held in an open markdown tab. */
@@ -166,6 +201,7 @@ function blankTab(partial: Partial<DocumentTab> & Pick<DocumentTab, 'path' | 'ti
     doc: emptyDoc(),
     frontMatter: null,
     savedContent: '',
+    lineEnding: '\n',
     diskModifiedAt: null,
     dirty: false,
     saving: false,
@@ -207,6 +243,7 @@ export const useDocumentStore = create<DocumentStore>((set, get) => ({
   tabs: [],
   activePath: null,
   loading: false,
+  workspaceGeneration: 0,
 
   openDocument: async (path) => {
     const existing = get().tabs.find((t) => t.path === path);
@@ -215,50 +252,87 @@ export const useDocumentStore = create<DocumentStore>((set, get) => ({
       return;
     }
 
-    const kind = fileKind(path);
-
-    // Preview-only files carry no editable content; the viewer loads them
-    // directly from disk.
-    if (kind !== 'markdown' && kind !== 'text') {
-      const tab = blankTab({ path, title: titleOf(path), kind });
-      set({ tabs: [...get().tabs, tab], activePath: path });
-      return;
+    const inFlight = openingDocuments.get(path);
+    if (inFlight) {
+      // The previous read may have been discarded because the workspace
+      // changed (or it failed). Wait for it, then retry under the current
+      // generation instead of leaving the user with no tab.
+      try {
+        await inFlight;
+      } catch {
+        // Fall through to the retry; the retry owns error reporting.
+      }
+      const tab = get().tabs.find((t) => t.path === path);
+      if (tab) {
+        set({ activePath: path });
+        return;
+      }
+      return get().openDocument(path);
     }
 
-    set({ loading: true });
-    try {
-      const file =
-        kind === 'markdown' ? await api.markdownRead(path) : await api.textRead(path);
+    const generation = get().workspaceGeneration;
+    const task = (async () => {
+      const kind = fileKind(path);
 
-      if (kind === 'text') {
+      // Preview-only files carry no editable content; the viewer loads them
+      // directly from disk.
+      if (kind !== 'markdown' && kind !== 'text') {
+        const tab = blankTab({ path, title: titleOf(path), kind });
+        set({ tabs: [...get().tabs, tab], activePath: path });
+        return;
+      }
+
+      set({ loading: true });
+      try {
+        const file =
+          kind === 'markdown' ? await api.markdownRead(path) : await api.textRead(path);
+
+        // The workspace was closed/replaced while this read was in flight.
+        // Never append a file from the previous repository to the new one.
+        if (get().workspaceGeneration !== generation) return;
+
+        if (kind === 'text') {
+          const tab = blankTab({
+            path,
+            title: titleOf(path),
+            kind,
+            savedContent: file.content,
+            lineEnding: detectLineEnding(file.content),
+            diskModifiedAt: file.modifiedAt,
+            sourceText: toLf(file.content),
+          });
+          set({ tabs: [...get().tabs, tab], activePath: path, loading: false });
+          return;
+        }
+
+        const parsed = parseMarkdown(file.content);
         const tab = blankTab({
           path,
           title: titleOf(path),
           kind,
+          doc: parsed.doc,
+          frontMatter: parsed.frontMatter,
           savedContent: file.content,
+          lineEnding: detectLineEnding(file.content),
           diskModifiedAt: file.modifiedAt,
-          sourceText: file.content,
+          hasUnsupportedContent: parsed.hasUnsupportedContent,
+          sourceText: toLf(file.content),
         });
         set({ tabs: [...get().tabs, tab], activePath: path, loading: false });
-        return;
+      } catch (error) {
+        // A stale read from a closed workspace should not surface an error in
+        // the new one, and must not clear the new workspace's loading state.
+        if (get().workspaceGeneration !== generation) return;
+        set({ loading: false });
+        throw error;
       }
+    })();
 
-      const parsed = parseMarkdown(file.content);
-      const tab = blankTab({
-        path,
-        title: titleOf(path),
-        kind,
-        doc: parsed.doc,
-        frontMatter: parsed.frontMatter,
-        savedContent: file.content,
-        diskModifiedAt: file.modifiedAt,
-        hasUnsupportedContent: parsed.hasUnsupportedContent,
-        sourceText: file.content,
-      });
-      set({ tabs: [...get().tabs, tab], activePath: path, loading: false });
-    } catch (error) {
-      set({ loading: false });
-      throw error;
+    openingDocuments.set(path, task);
+    try {
+      await task;
+    } finally {
+      if (openingDocuments.get(path) === task) openingDocuments.delete(path);
     }
   },
 
@@ -335,7 +409,7 @@ export const useDocumentStore = create<DocumentStore>((set, get) => ({
         return {
           ...tab,
           sourceText: source,
-          dirty: source !== tab.savedContent,
+          dirty: applyLineEnding(source, tab.lineEnding) !== tab.savedContent,
           saveError: null,
         };
       }),
@@ -358,12 +432,13 @@ export const useDocumentStore = create<DocumentStore>((set, get) => ({
         if (tab.path !== path || tab.kind !== 'markdown') return tab;
         if (!tab.sourceMode) {
           // Entering source mode: render the current editor state as Markdown.
+          // Stored text stays LF; `tabToText` restores the file's line ending.
           const sourceText = serializeMarkdown(tab.doc, { frontMatter: tab.frontMatter });
           return {
             ...tab,
             sourceMode: true,
             sourceText,
-            dirty: sourceText !== tab.savedContent,
+            dirty: applyLineEnding(sourceText, tab.lineEnding) !== tab.savedContent,
           };
         }
         // Leaving source mode: re-parse the edited Markdown into the editor.
@@ -374,7 +449,7 @@ export const useDocumentStore = create<DocumentStore>((set, get) => ({
           doc: parsed.doc,
           frontMatter: parsed.frontMatter,
           hasUnsupportedContent: parsed.hasUnsupportedContent,
-          dirty: tab.sourceText !== tab.savedContent,
+          dirty: applyLineEnding(tab.sourceText, tab.lineEnding) !== tab.savedContent,
         };
       }),
     });
@@ -580,8 +655,9 @@ export const useDocumentStore = create<DocumentStore>((set, get) => ({
             t.path === path
               ? {
                   ...t,
-                  sourceText: file.content,
+                  sourceText: toLf(file.content),
                   savedContent: file.content,
+                  lineEnding: detectLineEnding(file.content),
                   diskModifiedAt: file.modifiedAt,
                   dirty: false,
                   saveError: null,
@@ -601,8 +677,9 @@ export const useDocumentStore = create<DocumentStore>((set, get) => ({
                 ...t,
                 doc: parsed.doc,
                 frontMatter: parsed.frontMatter,
-                sourceText: file.content,
+                sourceText: toLf(file.content),
                 savedContent: file.content,
+                lineEnding: detectLineEnding(file.content),
                 diskModifiedAt: file.modifiedAt,
                 dirty: false,
                 saveError: null,
@@ -700,7 +777,14 @@ export const useDocumentStore = create<DocumentStore>((set, get) => ({
     });
   },
 
-  closeAll: () => set({ tabs: [], activePath: null }),
+  closeAll: () =>
+    set((state) => ({
+      tabs: [],
+      activePath: null,
+      loading: false,
+      // Invalidate reads that started in the old workspace.
+      workspaceGeneration: state.workspaceGeneration + 1,
+    })),
 }));
 
 /** Creates an empty in-memory document (used for new files). */

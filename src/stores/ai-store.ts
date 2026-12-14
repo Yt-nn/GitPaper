@@ -28,6 +28,12 @@ export interface AiSuggestion {
   ghost: boolean;
   /** Tab that started the request, so other open editors ignore it. */
   ownerPath: string | null;
+  /**
+   * Serialized document at request time. Accepting a suggestion after further
+   * edits would replace the wrong range, so the apply step refuses when this
+   * no longer matches.
+   */
+  documentSignature: string;
 }
 
 interface AiStore {
@@ -62,6 +68,7 @@ interface AiStore {
     blockRange?: { startIndex: number; endIndex: number } | null;
     ghost?: boolean;
     ownerPath?: string | null;
+    documentSignature?: string;
   }) => Promise<void>;
   cancel: () => Promise<void>;
   dismiss: () => void;
@@ -159,6 +166,7 @@ export const useAiStore = create<AiStore>((set, get) => ({
       blockRange: params.blockRange ?? null,
       ghost: params.ghost ?? false,
       ownerPath: params.ownerPath ?? null,
+      documentSignature: params.documentSignature ?? '',
     };
     set({ suggestion, activeRequestId: requestId });
 

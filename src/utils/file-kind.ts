@@ -9,7 +9,10 @@
 
 export type FileKind = 'markdown' | 'text' | 'image' | 'pdf' | 'office' | 'binary';
 
-const MARKDOWN_EXTS = new Set(['md', 'markdown', 'mdx']);
+// `.mdx` embeds JSX/ESM which the Markdown parser cannot model; opening it in
+// the WYSIWYG editor would rewrite those constructs. It stays in the plain-text
+// editor so the file is preserved byte-for-byte.
+const MARKDOWN_EXTS = new Set(['md', 'markdown']);
 
 const IMAGE_EXTS = new Set([
   'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'avif', 'ico',
@@ -29,7 +32,7 @@ const TEXT_EXTS = new Set([
   'py', 'rs', 'go', 'java', 'kt', 'kts', 'c', 'h', 'cpp', 'hpp', 'cc', 'cs',
   'rb', 'php', 'swift', 'sh', 'bash', 'zsh', 'ps1', 'bat', 'cmd',
   'sql', 'graphql', 'gql', 'proto', 'dockerfile', 'gitignore', 'editorconfig',
-  'lock', 'properties', 'gradle', 'makefile', 'cmake',
+  'lock', 'properties', 'gradle', 'makefile', 'cmake', 'mdx',
 ]);
 
 /** Files without an extension that are still plain text. */

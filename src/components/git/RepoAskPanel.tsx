@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import {
   ArrowUp,
   BookOpen,
@@ -57,11 +58,25 @@ export function RepoAskPanel({ onClose, onOpenCitation }: RepoAskPanelProps) {
 
   useEffect(() => {
     void loadAiConfig();
-    void api
-      .repoIndexStatus()
-      .then((status) => setIndexStatus({ docs: status.docs }))
-      .catch(() => setIndexStatus(null));
   }, [loadAiConfig]);
+
+  // The index is built in the background after the workspace opens; refresh
+  // the document count when it becomes ready instead of showing 0 forever.
+  useEffect(() => {
+    const refreshStatus = () => {
+      void api
+        .repoIndexStatus()
+        .then((status) => setIndexStatus({ docs: status.docs }))
+        .catch(() => setIndexStatus(null));
+    };
+    refreshStatus();
+    const unlistenReady = listen('repo-index-ready', refreshStatus).catch(() => null);
+    const unlistenFailed = listen('repo-index-failed', refreshStatus).catch(() => null);
+    return () => {
+      void unlistenReady.then((fn) => fn?.());
+      void unlistenFailed.then((fn) => fn?.());
+    };
+  }, []);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -134,7 +149,7 @@ export function RepoAskPanel({ onClose, onOpenCitation }: RepoAskPanelProps) {
 
   return (
     <div
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/35"
+      className="fixed inset-x-0 bottom-0 top-12 z-[70] flex items-center justify-center bg-black/35"
       onClick={onClose}
     >
       <div
